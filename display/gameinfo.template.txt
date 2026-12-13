@@ -1,0 +1,32 @@
+// Own gameinfo for the mod game directory (-game <dir>). Not a copy of Valve's file:
+// it only mounts our directory first (so our overlay files and the write path are ours)
+// and then the vanilla search paths, by absolute path, read-only.
+// The build script replaces @VANILLA@ with the Steam install dir (no trailing backslash).
+"GameInfo"
+{
+	game	"Left 4 Dead 2"
+	type	multiplayer_only
+	nomodels	1
+	nohimodel	1
+	l4dcrosshair	1
+	nodegraph	0
+	perfwizard	0
+	SupportsDX8	0
+	GameData	"left4dead2.fgd"
+
+	FileSystem
+	{
+		SteamAppId	550
+		ToolsAppId	563
+		SearchPaths
+		{
+			Game	|gameinfo_path|.
+			Game	"@VANILLA@\update"
+			Game	"@VANILLA@\left4dead2_dlc3"
+			Game	"@VANILLA@\left4dead2_dlc2"
+			Game	"@VANILLA@\left4dead2_dlc1"
+			Game	"@VANILLA@\left4dead2"
+			Game	"@VANILLA@\hl2"
+		}
+	}
+}

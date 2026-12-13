@@ -1,0 +1,16 @@
+{
+  "schema": 1,
+  "purpose": "Display/resolution/framerate layer for Left 4 Dead 2 Online. Read by the launcher.",
+  "build_script": "tools/Build-DisplayOverlay.ps1",
+  "game_dir": "%DOCUMENTS%\\My Games\\Left 4 Dead 2\\gamedir",
+  "launch_args_always": ["-insecure", "-game", "<game_dir>", "-novid"],
+  "launch_args_first_run": ["-w", "<native_width>", "-h", "<native_height>", "-freq", "<native_hz>", "+exec", "mod_display_defaults.cfg"],
+  "launch_args_optional": { "borderless": ["-windowed", "-noborder"], "windowed": ["-windowed"], "fullscreen": ["-fullscreen"], "vulkan": ["-vulkan"] },
+  "env": {
+    "__COMPAT_LAYER": "HighDpiAware",
+    "DXVK_CONFIG_FILE": "<game_dir>\\dxvk.conf",
+    "DXVK_STATE_CACHE_PATH": "<cache_dir>",
+    "DXVK_LOG_PATH": "<logs_dir>"
+  },
+  "status": "untested in-game: all entries marked [V] in README.md need a runtime check"
+}
