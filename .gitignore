@@ -1,0 +1,13 @@
+# Never commit game files
+*.vpk
+*.bsp
+/vanilla/
+/work/
+# Build output
+/build/
+/dist/
+*.obj
+*.pdb
+*.ilk
+*.log
+.vs/

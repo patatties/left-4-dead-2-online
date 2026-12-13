@@ -1,0 +1,12 @@
+{
+  "id": "left-4-dead-2",
+  "title": "Left 4 Dead 2",
+  "type": "mod",
+  "version": "0.1.0",
+  "requires_vanilla": { "files": ["left4dead2.exe"], "sha256": {} },
+  "entry": "launcher/left-4-dead-2.exe",
+  "launch_args": ["-insecure"],
+  "update": { "provider": "github-releases", "repo": "patatties/left-4-dead-2-online" },
+  "save_dir": "%DOCUMENTS%\\My Games\\Left 4 Dead 2",
+  "multiplayer": { "lan": true, "steam": true, "steam_app_id": 550 }
+}
