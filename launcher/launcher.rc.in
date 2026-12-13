@@ -1,0 +1,26 @@
+#include <winver.h>
+@L4D2MOD_ICON_LINE@
+1 24 "launcher.manifest"
+VS_VERSION_INFO VERSIONINFO
+FILEVERSION @L4D2MOD_VERSION_COMMAS@
+PRODUCTVERSION @L4D2MOD_VERSION_COMMAS@
+FILEOS VOS_NT_WINDOWS32
+FILETYPE VFT_APP
+BEGIN
+  BLOCK "StringFileInfo"
+  BEGIN
+    BLOCK "040904B0"
+    BEGIN
+      VALUE "CompanyName", "patatties"
+      VALUE "FileDescription", "@L4D2MOD_PRODUCT@"
+      VALUE "FileVersion", "@L4D2MOD_VERSION@+@L4D2MOD_COMMIT@"
+      VALUE "ProductName", "@L4D2MOD_PRODUCT@"
+      VALUE "ProductVersion", "@L4D2MOD_VERSION@"
+      VALUE "OriginalFilename", "left-4-dead-2.exe"
+    END
+  END
+  BLOCK "VarFileInfo"
+  BEGIN
+    VALUE "Translation", 0x409, 1200
+  END
+END
