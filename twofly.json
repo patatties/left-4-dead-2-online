@@ -3,7 +3,15 @@
   "title": "Left 4 Dead 2",
   "type": "mod",
   "version": "0.1.0",
-  "requires_vanilla": { "files": ["left4dead2.exe"], "sha256": {} },
+  "requires_vanilla": {
+    "steam_buildid": "26770911",
+    "files": ["left4dead2.exe", "bin/engine.dll", "left4dead2/bin/client.dll"],
+    "sha256": {
+      "left4dead2.exe": "C1007187E05ED681173B1C44C043980EDF72DFCB2183AD90EC8E6D874D1B14E3",
+      "bin/engine.dll": "D451800729322F25BFC65D58A408EDB4F4243A8EA8C26FABCCBBA4BC7ECC1DB3",
+      "left4dead2/bin/client.dll": "4D01ED9FB856D57CE549B8587C386F361083EE581B001295FAC0EFF4C835D52D"
+    }
+  },
   "entry": "launcher/left-4-dead-2.exe",
   "launch_args": ["-insecure"],
   "update": { "provider": "github-releases", "repo": "patatties/left-4-dead-2-online" },
