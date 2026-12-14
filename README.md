@@ -22,3 +22,17 @@ Status: early development, no playable release yet.
 | `vpk_association` | `0` | `0`: the game never asks to register `.vpk` addon files (`+cl_ignore_vpk_assocation 1`). `1`: vanilla behaviour, the main menu runs `bin\addoninstaller.exe /register` as administrator, which shows a Windows UAC prompt. |
 | `hud_safe_zone` | `16:9` | `16:9`: on screens wider than 16:9 (21:9, 32:9) the HUD (team status, weapons, health, kill feed, chat, ...) is kept inside a centred 16:9 zone instead of the screen edges. The launcher decides per start from `-w`/`-h`, then the saved resolution in `video.txt`, then the desktop. `off`: vanilla HUD. |
 | `extra_args` | empty | extra game arguments; `-secure` and `-game` are refused |
+
+## Launcher options
+
+The Steam client must be running with an account that owns Left 4 Dead 2; the launcher never starts Steam itself and says so when it is missing.
+
+| Option | Meaning |
+|---|---|
+| `--no-update` | skip the update check for this start |
+| `--update-only` | run the update check (and install an update), then exit without starting the game |
+| `--verify-vanilla` | packed builds only: re-check every unpacked game file in `cache\vanilla\` and repair damaged ones |
+| `--dry-run` | resolve everything and log the game command line, do not start |
+| `--window=...`, `--renderer=...` | override `launcher.ini` for this start |
+
+The launcher also accepts a game folder packed next to it (`<name>.bin`, `<name>.bin.001`, ...). That format exists only for private, local builds; such packs are never published here. It is unpacked once to `Documents\My Games\Left 4 Dead 2\cache\vanilla\` and reused on later starts.

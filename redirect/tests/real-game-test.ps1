@@ -24,6 +24,8 @@ param(
   [string]$Documents = '',
   [switch]$Trace,
   [switch]$StackDump,
+  # Seconds to wait for the game process (a repack unpacks its game files first on the first start).
+  [int]$StartTimeout = 120,
   # Extra steps after the main-menu shots, each "seconds|console command" (seconds = wait before the
   # command). Each command runs exactly once (alias guard), e.g. "0|jpeg","5|map c1m1_hotel","90|jpeg".
   [string[]]$Steps = @()
@@ -93,7 +95,7 @@ Write-Host "launcher pid $($lp.Id): $args2"
 
 # The game is our launcher's child; only that PID is ever stopped.
 $game = $null
-for ($i = 0; $i -lt 120 -and -not $game; $i++) {
+for ($i = 0; $i -lt $StartTimeout -and -not $game; $i++) {
   Start-Sleep 1
   $game = Get-CimInstance Win32_Process -Filter "Name='left4dead2.exe' AND ParentProcessId=$($lp.Id)" | Select-Object -First 1
   if ($lp.HasExited) { break }
@@ -145,4 +147,7 @@ $regDiff | ForEach-Object { "$($_.SideIndicator) $($_.InputObject)" } | Set-Cont
 Write-Host "Registry HKCU\Software\Valve\Source changes: $(@($regDiff).Count)  (reg-diff.txt)"
 if (Test-Path "$root\logs\console.log") { Copy-Item "$root\logs\console.log" $Out -Force }
 Write-Host "Steam folder changes: $(@($diff).Count)  (details in steam-diff.txt)"
+$consent = @(Get-Process consent -ErrorAction SilentlyContinue)
+Write-Host "consent.exe (UAC prompts) open: $($consent.Count)"
+if ($consent.Count) { Write-Host 'WARNING: a UAC prompt is open - stop testing and tell Peter' -ForegroundColor Red }
 $diff | Select-Object -First 20 | ForEach-Object { Write-Host "  $($_.SideIndicator) $($_.InputObject)" }

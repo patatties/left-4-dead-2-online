@@ -740,7 +740,10 @@ bool LoadConfig() {
     if (g.root.empty() || g.gamedir.empty() || g.steamdir.empty()) return false;
     // Misconfiguration guard: state must never be inside the Steam folder.
     if (StartsWithI(g.root, g.steamdir) || StartsWithI(g.gamedir, g.steamdir)) return false;
-    if (StartsWithI(g.steamdir, g.root)) return false;
+    // The game root may lie inside the state folder only as the repack's unpacked vanilla part
+    // (ROOT\cache\vanilla\<build>\); never in config\ saves\ logs\ or the -game dir.
+    if (StartsWithI(g.steamdir, g.root) && !StartsWithI(g.steamdir, g.root + L"cache\\vanilla\\")) return false;
+    if (StartsWithI(g.steamdir, g.gamedir)) return false;
     g.config = g.root + L"config\\";
     g.saves = g.root + L"saves\\";
     g.logs = g.root + L"logs\\";
@@ -938,7 +941,8 @@ BOOL APIENTRY DllMain(HMODULE h, DWORD reason, LPVOID) {
         return FALSE;
     }
     Log(L"--- l4d2mod_redirect active (pid %lu)", GetCurrentProcessId());
-    Log(L"root=%s gamedir=%s steamdir=%s", g.root.c_str(), g.gamedir.c_str(), g.steamdir.c_str());
+    static const char kFeatures[] = L4D2MOD_REDIRECT_FEATURES;
+    Log(L"root=%s gamedir=%s steamdir=%s (%S)", g.root.c_str(), g.gamedir.c_str(), g.steamdir.c_str(), kFeatures);
 
     InitializeCriticalSection(&g_regLock);
     g_regFile = g.config + L"registry.txt";

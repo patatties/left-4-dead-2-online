@@ -5,8 +5,10 @@
 //      and create config\ saves\ logs\ cache\.
 //   2. Mod root: payload appended to this exe (repack) -> extracted to cache\mod\<hash>\,
 //      otherwise the folder above this exe (mod package / build\package).
+//      Repack with vanilla part (container v2): check the .bin files next to the exe.
 //   3. Updater (RunUpdater -> l4d2upd_run from mod\updater, linked in), then mod-file check.
-//   4. Locate the Steam install of L4D2 (registry + libraryfolders.vdf), read-only.
+//   4. Steam client must run. Game root: the Steam install of L4D2 (registry + libraryfolders.vdf),
+//      read-only; or, for a repack with vanilla part, its copy unpacked to cache\vanilla\<buildid>\.
 //   5. Build the -game dir (cache\game\left4dead2) with display\tools\Build-DisplayOverlay.ps1.
 //   6. Start left4dead2.exe SUSPENDED with -insecure -game <dir> ..., inject
 //      l4d2mod_redirect.dll, resume. Refuse if -insecure cannot be guaranteed.
@@ -25,6 +27,11 @@
 #include <vector>
 #include <cstdio>
 #include <cstdarg>
+#include <cwctype>
+#include <atomic>
+#include <thread>
+#include <mutex>
+#include <algorithm>
 #include "../redirect/l4d2mod_shared.h"
 #include "../updater/include/l4d2_updater.h"
 #include "../updater/src/internal.h"   // upd::zip_extract, upd::json_parse
@@ -56,8 +63,8 @@ enum {
 
 // ---------------------------------------------------------------- options
 struct Options {
-    bool dryRun = false, test = false, quiet = false, noUpdate = false;
-    std::wstring steamDir, documents, target, window, renderer;
+    bool dryRun = false, test = false, quiet = false, noUpdate = false, updateOnly = false, verifyVanilla = false;
+    std::wstring steamDir, documents, target, window, renderer, updateApi;
     std::vector<std::wstring> gameArgs;
 } opt;
 
@@ -239,6 +246,9 @@ static void PrintHelp() {
     Log(L"  --dry-run          resolve everything and print the command line, do not start");
     Log(L"  --quiet            no message boxes");
     Log(L"  --no-update        skip the updater hook");
+    Log(L"  --update-only      run the updater, then exit without starting the game");
+    Log(L"  --verify-vanilla   repack: re-hash every unpacked game file (repairs damaged files)");
+    Log(L"  --update-api <url> tests only (with --test): use a local mock of the GitHub API");
     Log(L"  --renderer=vulkan|dx9            override config\\launcher.ini");
     Log(L"  --window=borderless|windowed|fullscreen|game");
     Log(L"  --steam-dir <dir>  Left 4 Dead 2 install dir (default: found via Steam)");
@@ -257,6 +267,9 @@ static bool ParseArgs(int& exitCode) {
         else if (a == L"--test") opt.test = true;
         else if (a == L"--quiet") opt.quiet = true;
         else if (a == L"--no-update" || a == L"--defer-updates") opt.noUpdate = true;   // read by the updater
+        else if (a == L"--update-only") opt.updateOnly = true;
+        else if (a == L"--verify-vanilla") opt.verifyVanilla = true;
+        else if (a == L"--update-api") next(opt.updateApi);
         else if (a == L"--updated") {}                                                // set by the updater on relaunch
         else if (a == L"--steam-dir") next(opt.steamDir);
         else if (a == L"--documents") next(opt.documents);
@@ -269,6 +282,7 @@ static bool ParseArgs(int& exitCode) {
         else opt.gameArgs.push_back(a);
     }
     LocalFree(argv);
+    if (!opt.updateApi.empty() && !opt.test) { exitCode = Fail(EXIT_REFUSED, L"--update-api is only allowed together with --test"); return false; }
     return true;
 }
 
@@ -338,46 +352,107 @@ static void LoadLauncherConfig() {
     if (!opt.window.empty()) cfg.window = opt.window;
 }
 
-// ---------------------------------------------------------------- mod root / repack payload (§6.1, §7)
-static bool ReadPayloadFooter(const std::string& self, L4D2ModPayloadFooter& f) {
-    if (self.size() < sizeof(f)) return false;
-    memcpy(&f, self.data() + self.size() - sizeof(f), sizeof(f));
-    return memcmp(f.magic, L4D2MOD_PAYLOAD_MAGIC, 16) == 0;
+// ---------------------------------------------------------------- repack container (§6.1, §7)
+// v1: <stub><mod zip><L4D2ModPayloadFooter>                          mod part only; game from Steam
+// v2: <stub><mod zip><vanilla ref JSON><L4D2ModContainerFooter2>     vanilla part in <exe-base>.bin[.NNN]
+// Plain stub (no footer): mod package / TwoFly mode.
+static const char kStubFeatures[] = L4D2MOD_STUB_FEATURES;
+static bool RemoveTree(const std::wstring& dir);
+
+struct Container {
+    int version = 0;              // 0 = plain stub, 1 or 2
+    std::string stub, mod, vref;  // raw parts (the exe itself is small: stub + mod zip + reference)
+} C;
+
+static bool SplitContainerBytes(const std::string& self, Container& c, std::wstring& err) {
+    c = Container{};
+    unsigned char h[32];
+    if (self.size() >= sizeof(L4D2ModContainerFooter2)) {
+        L4D2ModContainerFooter2 f;
+        memcpy(&f, self.data() + self.size() - sizeof(f), sizeof(f));
+        if (memcmp(f.magic, L4D2MOD_CONTAINER2_MAGIC, 16) == 0) {
+            unsigned long long end = self.size() - sizeof(f);
+            if (f.modOffset > end || f.modSize > end - f.modOffset || f.vrefOffset != f.modOffset + f.modSize ||
+                f.vrefSize != end - f.vrefOffset) { err = L"Repack exe is damaged (container sizes)."; return false; }
+            c.stub = self.substr(0, (size_t)f.modOffset);
+            c.mod = self.substr((size_t)f.modOffset, (size_t)f.modSize);
+            c.vref = self.substr((size_t)f.vrefOffset, (size_t)f.vrefSize);
+            if (!Sha256(c.mod.data(), c.mod.size(), h) || memcmp(h, f.modSha256, 32) != 0) { err = L"Repack exe is damaged (SHA-256 of the mod part)."; return false; }
+            if (!Sha256(c.vref.data(), c.vref.size(), h) || memcmp(h, f.vrefSha256, 32) != 0) { err = L"Repack exe is damaged (SHA-256 of the vanilla reference)."; return false; }
+            c.version = 2;
+            return true;
+        }
+    }
+    if (self.size() >= sizeof(L4D2ModPayloadFooter)) {
+        L4D2ModPayloadFooter f;
+        memcpy(&f, self.data() + self.size() - sizeof(f), sizeof(f));
+        if (memcmp(f.magic, L4D2MOD_PAYLOAD_MAGIC, 16) == 0) {
+            unsigned long long end = self.size() - sizeof(f);
+            if (f.offset > end || f.size != end - f.offset) { err = L"Repack payload is damaged (size)."; return false; }
+            c.stub = self.substr(0, (size_t)f.offset);
+            c.mod = self.substr((size_t)f.offset, (size_t)f.size);
+            if (!Sha256(c.mod.data(), c.mod.size(), h) || memcmp(h, f.sha256, 32) != 0) { err = L"Repack payload is damaged (SHA-256)."; return false; }
+            c.version = 1;
+            return true;
+        }
+    }
+    return true;   // plain stub
 }
 
-// Repack: the payload is the mod package zip (same format as the release asset).
-static bool ExtractPayload(bool& hasPayload) {
-    hasPayload = false;
-    std::string self;
-    L4D2ModPayloadFooter f;
-    if (!ReadAll(P.self, self) || !ReadPayloadFooter(self, f)) return true;   // plain stub (mod package)
-    hasPayload = true;
-    if (f.offset + f.size + sizeof(f) != self.size()) { Fail(EXIT_SETUP, L"Repack payload is damaged (size)."); return false; }
-    const char* pay = self.data() + f.offset;
+// New container bytes. Version 2 when there is a vanilla reference, else version 1.
+static std::string BuildContainer(const std::string& stub, const std::string& mod, const std::string& vref, bool v2) {
+    std::string out = stub + mod;
+    if (v2) {
+        out += vref;
+        L4D2ModContainerFooter2 f{};
+        memcpy(f.magic, L4D2MOD_CONTAINER2_MAGIC, 16);
+        f.modOffset = stub.size(); f.modSize = mod.size();
+        Sha256(mod.data(), mod.size(), f.modSha256);
+        f.vrefOffset = stub.size() + mod.size(); f.vrefSize = vref.size();
+        Sha256(vref.data(), vref.size(), f.vrefSha256);
+        out.append((const char*)&f, sizeof(f));
+    } else {
+        L4D2ModPayloadFooter f{};
+        memcpy(f.magic, L4D2MOD_PAYLOAD_MAGIC, 16);
+        f.offset = stub.size(); f.size = mod.size();
+        Sha256(mod.data(), mod.size(), f.sha256);
+        out.append((const char*)&f, sizeof(f));
+    }
+    return out;
+}
+
+// Repack: the mod part is the mod package zip (same format as the release asset).
+static bool ExtractPayload() {
+    if (C.mod.empty()) return true;
     unsigned char sha[32];
-    if (!Sha256(pay, (size_t)f.size, sha) || memcmp(sha, f.sha256, 32) != 0) { Fail(EXIT_SETUP, L"Repack payload is damaged (SHA-256)."); return false; }
+    Sha256(C.mod.data(), C.mod.size(), sha);
     std::wstring hex = Hex(sha, 8);
     std::wstring dst = P.cache + L"mod\\" + hex;
     P.modRoot = dst;
-    if (FileExists(dst + L"\\.complete")) { Log(L"payload %s already extracted", hex.c_str()); return true; }
+    if (FileExists(dst + L"\\.complete")) { Log(L"mod part %s already extracted", hex.c_str()); return true; }
     std::wstring tmp = dst + L".tmp" + std::to_wstring(GetCurrentProcessId());
     std::wstring zip = tmp + L".zip";
-    if (!WriteAll(zip, pay, (size_t)f.size)) return Fail(EXIT_SETUP, L"cannot write %s", zip.c_str()), false;
+    if (!WriteAll(zip, C.mod.data(), C.mod.size())) return Fail(EXIT_SETUP, L"cannot write %s", zip.c_str()), false;
     std::vector<std::string> files; std::string err;
     bool ok = upd::zip_extract(zip, tmp, files, err);
     DeleteFileW(zip.c_str());
-    if (!ok) return Fail(EXIT_SETUP, L"Repack payload cannot be unpacked: %s", FromUtf8(err).c_str()), false;
+    if (!ok) return Fail(EXIT_SETUP, L"Repack mod part cannot be unpacked: %s", FromUtf8(err).c_str()), false;
     WriteAll(tmp + L"\\.complete", "", 0);
     if (!MoveFileExW(tmp.c_str(), dst.c_str(), 0) && !FileExists(dst + L"\\.complete"))
-        return Fail(EXIT_SETUP, L"cannot move payload into %s", dst.c_str()), false;
-    Log(L"payload %s (%zu files) extracted to %s", hex.c_str(), files.size(), dst.c_str());
+        return Fail(EXIT_SETUP, L"cannot move the mod part into %s", dst.c_str()), false;
+    Log(L"mod part %s (%zu files) extracted to %s", hex.c_str(), files.size(), dst.c_str());
     return true;
 }
 
 static bool ResolveModRoot() {
-    if (!ExtractPayload(P.repack)) return false;
-    if (!P.repack) P.modRoot = Parent(P.selfDir);   // <modroot>\launcher\left-4-dead-2.exe
-    Log(L"mod root: %s (%s)", P.modRoot.c_str(), P.repack ? L"repack payload" : L"mod package");
+    std::string self; std::wstring err;
+    if (!ReadAll(P.self, self)) return Fail(EXIT_SETUP, L"cannot read %s", P.self.c_str()), false;
+    if (!SplitContainerBytes(self, C, err)) return Fail(EXIT_SETUP, L"%s\n\nGet a fresh copy of %s.", err.c_str(), Leaf(P.self).c_str()), false;
+    P.repack = C.version != 0;
+    if (P.repack) { if (!ExtractPayload()) return false; }
+    else P.modRoot = Parent(P.selfDir);   // <modroot>\launcher\left-4-dead-2.exe
+    Log(L"mod root: %s (%s)", P.modRoot.c_str(),
+        C.version == 2 ? L"repack with vanilla part" : C.version == 1 ? L"repack, mod part only" : L"mod package");
     return true;
 }
 
@@ -397,25 +472,27 @@ static std::wstring ModVersionFromTwofly(const std::wstring& modRoot) {
 }
 
 // ---------------------------------------------------------------- updater (§6, §6.1)
-// Repack container callbacks: <stub><payload zip><footer>. Only the payload (mod part) or the
-// stub change; Left 4 Dead 2 itself is never part of the container (Steam install, read-only).
-static std::wstring WriteContainer(const std::string& stub, const std::string& payload) {
-    std::string out = stub + payload;
-    L4D2ModPayloadFooter f{};
-    memcpy(f.magic, L4D2MOD_PAYLOAD_MAGIC, 16);
-    f.offset = stub.size(); f.size = payload.size();
-    Sha256(payload.data(), payload.size(), f.sha256);
-    out.append((const char*)&f, sizeof(f));
-    std::wstring tmp = P.self + L".new";
-    if (!WriteAll(tmp, out.data(), out.size())) return L"";
-    return tmp;
+// Repack container callbacks. Only the mod part or the stub change. The vanilla reference (and with
+// it the .bin files) is carried over byte for byte: the vanilla part never changes through an update.
+static bool ReloadContainer(Container& c) {
+    std::string self; std::wstring err;
+    return ReadAll(P.self, self) && SplitContainerBytes(self, c, err) && c.version != 0;
 }
-static bool SplitContainer(std::string& stub, std::string& payload) {
-    std::string self; L4D2ModPayloadFooter f;
-    if (!ReadAll(P.self, self) || !ReadPayloadFooter(self, f)) return false;
-    stub = self.substr(0, (size_t)f.offset);
-    payload = self.substr((size_t)f.offset, (size_t)f.size);
-    return true;
+static int WriteNewExe(const std::string& bytes) {
+    std::wstring tmp = P.self + L".new";
+    if (!WriteAll(tmp, bytes.data(), bytes.size())) {
+        DeleteFileW(tmp.c_str());
+        Log(L"repack: cannot write next to the exe; cache fallback");
+        return L4D2UPD_OPS_READONLY;
+    }
+    // The first replacement in this run moves the running exe to <exe>.old. A second one (stub after
+    // mod part) replaces the new, not running file directly: <exe>.old is still the running image.
+    static bool replacedOnce = false;
+    bool ok = replacedOnce ? MoveFileExW(tmp.c_str(), P.self.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) != 0
+                           : l4d2upd_replace_file_inplace(P.self.c_str(), tmp.c_str()) != 0;
+    if (!ok) { Log(L"repack: cannot replace %s (error %lu)", P.self.c_str(), GetLastError()); DeleteFileW(tmp.c_str()); return L4D2UPD_OPS_READONLY; }
+    replacedOnce = true;
+    return L4D2UPD_OPS_OK;
 }
 static int OpsGetModVersion(void*, wchar_t* buf, size_t cap) {
     std::wstring v = ModVersionFromTwofly(P.modRoot);
@@ -424,31 +501,78 @@ static int OpsGetModVersion(void*, wchar_t* buf, size_t cap) {
     return L4D2UPD_OPS_OK;
 }
 static int OpsReplaceModPart(void*, const wchar_t* zipPath, const wchar_t* ver) {
-    std::string stub, oldPayload, zip;
-    if (!SplitContainer(stub, oldPayload) || !ReadAll(zipPath, zip)) return L4D2UPD_OPS_FAIL;
-    std::wstring tmp = WriteContainer(stub, zip);
-    if (tmp.empty()) { Log(L"repack: cannot write next to the exe; cache fallback"); return L4D2UPD_OPS_READONLY; }
-    if (!l4d2upd_replace_file_inplace(P.self.c_str(), tmp.c_str())) { DeleteFileW(tmp.c_str()); return L4D2UPD_OPS_READONLY; }
-    Log(L"repack: mod part replaced with %s", ver);
-    return L4D2UPD_OPS_OK;
+    Container c; std::string zip;
+    if (!ReloadContainer(c) || !ReadAll(zipPath, zip) || zip.size() < 4 || zip.compare(0, 2, "PK") != 0) return L4D2UPD_OPS_FAIL;
+    if (c.version == 2) {
+        // The game root of this repack lies in the cache; an older redirect DLL refuses that and the game
+        // could not start any more. Only take a mod part whose DLL supports it.
+        std::wstring tmp = P.cache + L"modcheck-" + std::to_wstring(GetCurrentProcessId());
+        std::vector<std::string> files; std::string err, dll;
+        bool ok = upd::zip_extract(zipPath, tmp, files, err) && ReadAll(tmp + L"\\launcher\\" L4D2MOD_REDIRECT_DLL, dll) &&
+                  dll.find(L4D2MOD_REDIRECT_FEATURES) != std::string::npos;
+        RemoveTree(tmp);
+        if (!ok) {
+            Log(L"repack: mod part %s does not support the unpacked game root (needs %S); kept the current mod part", ver, L4D2MOD_REDIRECT_FEATURES);
+            return L4D2UPD_OPS_FAIL;
+        }
+    }
+    int rc = WriteNewExe(BuildContainer(c.stub, zip, c.vref, c.version == 2));
+    if (rc == L4D2UPD_OPS_OK) Log(L"repack: mod part replaced in place with %s (vanilla part unchanged)", ver);
+    return rc;
 }
 static int OpsGetStubSha256(void*, char* hex65) {
-    std::string stub, payload;
-    if (!SplitContainer(stub, payload)) return L4D2UPD_OPS_FAIL;
-    unsigned char h[32]; if (!Sha256(stub.data(), stub.size(), h)) return L4D2UPD_OPS_FAIL;
+    Container c;
+    if (!ReloadContainer(c)) return L4D2UPD_OPS_FAIL;
+    unsigned char h[32]; if (!Sha256(c.stub.data(), c.stub.size(), h)) return L4D2UPD_OPS_FAIL;
     static const char* d = "0123456789abcdef";
     for (int i = 0; i < 32; ++i) { hex65[i * 2] = d[h[i] >> 4]; hex65[i * 2 + 1] = d[h[i] & 15]; }
     hex65[64] = 0;
     return L4D2UPD_OPS_OK;
 }
+
+// A released stub is built without the game icon (that icon never goes to GitHub). Copy the icon
+// resources of the running repack exe into the new stub, so the repack keeps its icon.
+struct ResCopy { HANDLE upd; bool ok; };
+static BOOL CALLBACK CopyResLang(HMODULE m, LPCWSTR type, LPCWSTR name, WORD lang, LONG_PTR p) {
+    auto* c = (ResCopy*)p;
+    HRSRC r = FindResourceExW(m, type, name, lang);
+    HGLOBAL g = r ? LoadResource(m, r) : nullptr;
+    void* data = g ? LockResource(g) : nullptr;
+    if (!data || !UpdateResourceW(c->upd, type, name, lang, data, SizeofResource(m, r))) c->ok = false;
+    return TRUE;
+}
+static BOOL CALLBACK CopyResName(HMODULE m, LPCWSTR type, LPWSTR name, LONG_PTR p) {
+    EnumResourceLanguagesW(m, type, name, CopyResLang, p);
+    return TRUE;
+}
+static bool CopyIconResources(const std::wstring& from, const std::wstring& to) {
+    HMODULE src = LoadLibraryExW(from.c_str(), nullptr, LOAD_LIBRARY_AS_DATAFILE | LOAD_LIBRARY_AS_IMAGE_RESOURCE);
+    if (!src) return false;
+    if (!FindResourceW(src, MAKEINTRESOURCEW(1), RT_GROUP_ICON)) { FreeLibrary(src); return true; }   // nothing to copy
+    HANDLE upd = BeginUpdateResourceW(to.c_str(), FALSE);
+    if (!upd) { FreeLibrary(src); return false; }
+    ResCopy c{ upd, true };
+    EnumResourceNamesW(src, RT_ICON, CopyResName, (LONG_PTR)&c);
+    EnumResourceNamesW(src, RT_GROUP_ICON, CopyResName, (LONG_PTR)&c);
+    FreeLibrary(src);
+    return EndUpdateResourceW(upd, !c.ok) && c.ok;
+}
+
 static int OpsReplaceStub(void*, const wchar_t* stubPath, const wchar_t* ver) {
-    std::string oldStub, payload, stub;
-    if (!SplitContainer(oldStub, payload) || !ReadAll(stubPath, stub)) return L4D2UPD_OPS_FAIL;
-    std::wstring tmp = WriteContainer(stub, payload);
-    if (tmp.empty()) return L4D2UPD_OPS_READONLY;
-    if (!l4d2upd_replace_file_inplace(P.self.c_str(), tmp.c_str())) { DeleteFileW(tmp.c_str()); return L4D2UPD_OPS_READONLY; }
-    Log(L"repack: stub replaced with %s", ver);
-    return L4D2UPD_OPS_OK;
+    Container c; std::string stub;
+    if (!ReloadContainer(c) || !ReadAll(stubPath, stub)) return L4D2UPD_OPS_FAIL;
+    if (stub.size() < 2 || stub.compare(0, 2, "MZ") != 0) { Log(L"repack: new stub %s is not an exe; kept the current stub", ver); return L4D2UPD_OPS_FAIL; }
+    if (c.version == 2 && stub.find(kStubFeatures) == std::string::npos) {
+        Log(L"repack: new stub %s does not understand the vanilla part (container v2); kept the current stub", ver);
+        return L4D2UPD_OPS_FAIL;
+    }
+    std::wstring tmp = P.cache + L"stub-" + std::to_wstring(GetCurrentProcessId()) + L".exe";
+    if (WriteAll(tmp, stub.data(), stub.size()) && CopyIconResources(P.self, tmp)) ReadAll(tmp, stub);
+    else Log(L"repack: could not copy the icon into the new stub; using it without");
+    DeleteFileW(tmp.c_str());
+    int rc = WriteNewExe(BuildContainer(stub, c.mod, c.vref, c.version == 2));
+    if (rc == L4D2UPD_OPS_OK) Log(L"repack: stub replaced in place with %s", ver);
+    return rc;
 }
 
 // The single call point for the updater, before the game dir is built.
@@ -473,6 +597,11 @@ static bool RunUpdater() {
     o.relaunch = 1;
     o.repack = P.repack ? &ops : nullptr;
     o.data_dir = dataDir.c_str();
+    if (!opt.updateApi.empty()) {   // tests only (--test): local mock of the GitHub API
+        o.api_base = opt.updateApi.c_str();
+        o.allow_http = 1;
+        Log(L"updater: test API %s", opt.updateApi.c_str());
+    }
     if (opt.dryRun) {
         Log(L"updater: dry run, not contacted (deferred=%d)", l4d2upd_updates_deferred(&o));
     } else {
@@ -495,6 +624,461 @@ static bool RunUpdater() {
     return false;
 }
 
+// ---------------------------------------------------------------- vanilla part (repack v2, §6.1, §7)
+// The .bin files hold all vanilla files uncompressed, back to back, plus a text index
+// ("<sha256> <size> <offset> <mtime> <path>" per file). The exe holds a small JSON reference with the
+// container id, the part sizes and the SHA-256 of the index, so the exe and its .bin files are bound
+// together: exe -> index hash -> per-file hashes -> file bytes.
+//
+// Start: check the .bin headers (cheap) and the index hash, then unpack once to
+// cache\vanilla\<buildid>\ and reuse it on later starts. Reuse = every file's size and mtime match the
+// index (a stat per file, no hashing). Missing or changed files are unpacked again (per file); every
+// unpacked file is checked against its SHA-256 while it is written. --verify-vanilla re-hashes the cache.
+struct VanillaPart { std::wstring path; unsigned long long size = 0; };
+struct VanillaEntry { unsigned long long size = 0, offset = 0, mtime = 0; std::string sha; std::wstring rel; };
+struct Vanilla {
+    std::string container, indexSha;
+    std::wstring buildid, dir;
+    unsigned long long partSize = 0, indexOffset = 0, indexSize = 0, files = 0, bytes = 0;
+    std::vector<VanillaPart> parts;
+    std::vector<VanillaEntry> entries;
+} V;
+
+static std::wstring BinName(size_t i) {
+    std::wstring base = P.self;
+    if (base.size() > 4 && EqI(base.substr(base.size() - 4), L".exe")) base.resize(base.size() - 4);
+    if (i == 0) return base + L".bin";
+    wchar_t sfx[16]; _snwprintf_s(sfx, _TRUNCATE, L".bin.%03u", (unsigned)i);
+    return base + sfx;
+}
+
+static std::wstring BinList() {
+    std::wstring s;
+    for (size_t i = 0; i < V.parts.size(); ++i) { if (i) s += L", "; s += Leaf(V.parts[i].path); }
+    return s;
+}
+
+static bool ParseVanillaRef(std::wstring& err) {
+    upd::Json j;
+    if (!upd::json_parse(C.vref, j) || j.type != upd::Json::Obj) { err = L"vanilla reference is not valid JSON"; return false; }
+    auto num = [&](const char* k) -> unsigned long long { const upd::Json* v = j.get(k); return v && v->type == upd::Json::Num ? (unsigned long long)v->num : 0; };
+    auto str = [&](const char* k) -> std::string { const upd::Json* v = j.get(k); return v ? v->as_string() : std::string(); };
+    if (num("format") != 1) { err = L"unknown vanilla reference format"; return false; }
+    V.container = str("container"); V.indexSha = upd::lower(str("index_sha256"));
+    V.buildid = FromUtf8(str("buildid"));
+    V.partSize = num("part_size"); V.indexOffset = num("index_offset"); V.indexSize = num("index_size");
+    V.files = num("files"); V.bytes = num("bytes");
+    const upd::Json* parts = j.get("parts");
+    if (V.container.size() != 32 || V.indexSha.size() != 64 || !V.partSize || !parts || parts->type != upd::Json::Arr || parts->arr.empty()) {
+        err = L"vanilla reference is incomplete"; return false;
+    }
+    unsigned long long total = 0;
+    for (size_t i = 0; i < parts->arr.size(); ++i) {
+        const upd::Json* s = parts->arr[i].get("size");
+        VanillaPart p; p.path = BinName(i); p.size = s && s->type == upd::Json::Num ? (unsigned long long)s->num : 0;
+        if (!p.size || p.size > V.partSize || (i + 1 < parts->arr.size() && p.size != V.partSize)) { err = L"vanilla reference has bad part sizes"; return false; }
+        total += p.size;
+        V.parts.push_back(p);
+    }
+    if (V.indexOffset + V.indexSize != total) { err = L"vanilla reference does not match its parts"; return false; }
+    for (wchar_t ch : V.buildid) if (!iswalnum(ch)) { err = L"bad build id"; return false; }
+    if (V.buildid.empty()) V.buildid = L"unknown";
+    return true;
+}
+
+static std::string ContainerHex(const unsigned char* p) {
+    static const char* d = "0123456789abcdef"; std::string s;
+    for (int i = 0; i < 16; ++i) { s += d[p[i] >> 4]; s += d[p[i] & 15]; }
+    return s;
+}
+
+// Cheap check on every start: all .bin files present, right size, right header (container id, index).
+static bool CheckBinParts() {
+    std::wstring exeName = Leaf(P.self);
+    for (size_t i = 0; i < V.parts.size(); ++i) {
+        const VanillaPart& p = V.parts[i];
+        std::wstring name = Leaf(p.path);
+        WIN32_FILE_ATTRIBUTE_DATA a{};
+        if (!GetFileAttributesExW(p.path.c_str(), GetFileExInfoStandard, &a) || (a.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY))
+            return Fail(EXIT_SETUP, L"%s is missing.\n\n%s needs all its game data files next to it, from the same build:\n%s",
+                        name.c_str(), exeName.c_str(), BinList().c_str()), false;
+        unsigned long long sz = ((unsigned long long)a.nFileSizeHigh << 32) | a.nFileSizeLow;
+        L4D2RepackBinHeader h{};
+        HANDLE f = CreateFileW(p.path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr);
+        DWORD got = 0;
+        bool read = f != INVALID_HANDLE_VALUE && ReadFile(f, &h, sizeof(h), &got, nullptr) && got == sizeof(h);
+        if (f != INVALID_HANDLE_VALUE) CloseHandle(f);
+        bool ok = read && memcmp(h.magic, L4D2MOD_BIN_MAGIC, 16) == 0 && ContainerHex(h.container) == V.container &&
+                  h.partIndex == i && h.partCount == V.parts.size() && h.dataSize == p.size &&
+                  h.streamOffset == i * V.partSize && sz == sizeof(h) + p.size;
+        if (!ok) {
+            Log(L"bin check: %s size %llu (expected %llu), header %s", name.c_str(), sz, sizeof(h) + p.size,
+                read ? FromUtf8(ContainerHex(h.container)).c_str() : L"unreadable");
+            return Fail(EXIT_SETUP, L"%s does not belong to this %s (other build, or damaged).\n\n"
+                        L"Use the .exe and the .bin files of the same repack build together:\n%s",
+                        name.c_str(), exeName.c_str(), BinList().c_str()), false;
+        }
+    }
+    Log(L"vanilla part: %zu .bin file(s) match (container %S, build %s, %llu files, %llu bytes)",
+        V.parts.size(), V.container.c_str(), V.buildid.c_str(), V.files, V.bytes);
+    return true;
+}
+
+// Reads from the logical stream over all .bin files. One reader per thread (own handles).
+struct PartReader {
+    std::vector<HANDLE> h;
+    ~PartReader() { for (HANDLE x : h) if (x != INVALID_HANDLE_VALUE) CloseHandle(x); }
+    bool Open() {
+        for (auto& p : V.parts) {
+            h.push_back(CreateFileW(p.path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_FLAG_SEQUENTIAL_SCAN, nullptr));
+            if (h.back() == INVALID_HANDLE_VALUE) return false;
+        }
+        return true;
+    }
+    bool Read(unsigned long long off, void* buf, size_t n) {
+        char* d = (char*)buf;
+        while (n) {
+            size_t i = (size_t)(off / V.partSize);
+            unsigned long long in = off % V.partSize;
+            if (i >= h.size() || in >= V.parts[i].size) return false;
+            DWORD chunk = (DWORD)std::min<unsigned long long>(n, V.parts[i].size - in);
+            unsigned long long fo = sizeof(L4D2RepackBinHeader) + in;
+            OVERLAPPED ov{}; ov.Offset = (DWORD)fo; ov.OffsetHigh = (DWORD)(fo >> 32);
+            DWORD got = 0;
+            if (!ReadFile(h[i], d, chunk, &got, &ov) || got != chunk) return false;
+            d += chunk; n -= chunk; off += chunk;
+        }
+        return true;
+    }
+};
+
+static bool LoadVanillaIndex() {
+    PartReader r;
+    std::string idx((size_t)V.indexSize, '\0');
+    if (!r.Open() || !r.Read(V.indexOffset, &idx[0], idx.size()))
+        return Fail(EXIT_SETUP, L"The game data files (%s) cannot be read.", BinList().c_str()), false;
+    std::string hex;
+    if (!upd::sha256_buf(idx.data(), idx.size(), hex) || upd::lower(hex) != V.indexSha)
+        return Fail(EXIT_SETUP, L"The game data files do not belong to %s (index checksum differs).\n\n"
+                    L"Use the .exe and the .bin files of the same repack build together.", Leaf(P.self).c_str()), false;
+    size_t pos = 0;
+    auto line = [&](std::string& out) { size_t e = idx.find('\n', pos); if (e == std::string::npos) return false; out = idx.substr(pos, e - pos); pos = e + 1; return true; };
+    std::string l;
+    if (!line(l) || l != "L4D2REPACK-INDEX 1") return Fail(EXIT_SETUP, L"Unknown game data index format."), false;
+    V.entries.reserve((size_t)V.files);
+    while (line(l)) {
+        if (l.empty()) continue;
+        VanillaEntry e;
+        char* p = &l[0];
+        if (l.size() < 66 || l[64] != ' ') return Fail(EXIT_SETUP, L"Game data index is damaged."), false;
+        e.sha = l.substr(0, 64);
+        p += 65;
+        e.size = _strtoui64(p, &p, 10); e.offset = _strtoui64(p, &p, 10); e.mtime = _strtoui64(p, &p, 10);
+        if (*p != ' ') return Fail(EXIT_SETUP, L"Game data index is damaged."), false;
+        std::string rel = upd::safe_rel_path(p + 1);
+        if (rel.empty() || e.offset + e.size > V.indexOffset) return Fail(EXIT_SETUP, L"Game data index has a bad entry."), false;
+        for (char& ch : rel) if (ch == '/') ch = '\\';
+        e.rel = FromUtf8(rel);
+        V.entries.push_back(std::move(e));
+    }
+    if (V.entries.size() != V.files) return Fail(EXIT_SETUP, L"Game data index is incomplete."), false;
+    return true;
+}
+
+// ---- progress window (interactive first start only; never in --test/--quiet)
+static std::atomic<unsigned long long> g_progDone{ 0 };
+static unsigned long long g_progTotal = 0;
+static HWND g_progWnd = nullptr;
+static LRESULT CALLBACK ProgressProc(HWND h, UINT m, WPARAM w, LPARAM l) {
+    switch (m) {
+    case WM_TIMER: InvalidateRect(h, nullptr, FALSE); return 0;
+    case WM_PAINT: {
+        PAINTSTRUCT ps; HDC dc = BeginPaint(h, &ps);
+        RECT rc; GetClientRect(h, &rc);
+        FillRect(dc, &rc, (HBRUSH)(COLOR_WINDOW + 1));
+        double f = g_progTotal ? (double)g_progDone.load() / (double)g_progTotal : 0;
+        wchar_t t[256];
+        _snwprintf_s(t, _TRUNCATE, L"First start: unpacking the game files to My Games\\Left 4 Dead 2\\cache.\n%.1f of %.1f GB (%d%%). This happens only once.",
+                     g_progDone.load() / 1e9, g_progTotal / 1e9, (int)(f * 100));
+        SelectObject(dc, GetStockObject(DEFAULT_GUI_FONT));
+        SetBkMode(dc, TRANSPARENT);
+        RECT tr{ 16, 12, rc.right - 16, 60 };
+        DrawTextW(dc, t, -1, &tr, DT_LEFT | DT_WORDBREAK);
+        RECT bar{ 16, 66, rc.right - 16, 86 };
+        FrameRect(dc, &bar, (HBRUSH)GetStockObject(GRAY_BRUSH));
+        RECT fill{ bar.left + 1, bar.top + 1, bar.left + 1 + (LONG)((bar.right - bar.left - 2) * f), bar.bottom - 1 };
+        FillRect(dc, &fill, (HBRUSH)(COLOR_HIGHLIGHT + 1));
+        EndPaint(h, &ps);
+        return 0;
+    }
+    case WM_CLOSE: return 0;                     // cannot be cancelled halfway; closing is harmless anyway
+    case WM_APP: DestroyWindow(h); return 0;
+    case WM_DESTROY: PostQuitMessage(0); return 0;
+    }
+    return DefWindowProcW(h, m, w, l);
+}
+static void ProgressThread() {
+    WNDCLASSW wc{}; wc.lpfnWndProc = ProgressProc; wc.hInstance = GetModuleHandleW(nullptr);
+    wc.lpszClassName = L"L4D2RepackProgress"; wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+    wc.hIcon = LoadIconW(wc.hInstance, MAKEINTRESOURCEW(1));
+    RegisterClassW(&wc);
+    int w = 460, h = 140;
+    g_progWnd = CreateWindowExW(0, wc.lpszClassName, L"Left 4 Dead 2", WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX,
+        (GetSystemMetrics(SM_CXSCREEN) - w) / 2, (GetSystemMetrics(SM_CYSCREEN) - h) / 2, w, h, nullptr, nullptr, wc.hInstance, nullptr);
+    if (!g_progWnd) return;
+    ShowWindow(g_progWnd, SW_SHOWNORMAL);
+    SetTimer(g_progWnd, 1, 250, nullptr);
+    MSG msg;
+    while (GetMessageW(&msg, nullptr, 0, 0) > 0) { TranslateMessage(&msg); DispatchMessageW(&msg); }
+}
+
+// ---- unpack / verify workers
+struct VanillaJob {
+    std::vector<size_t> list;
+    bool verifyOnly = false;                 // true: hash the cached files, collect mismatches
+    std::atomic<size_t> next{ 0 };
+    std::atomic<bool> failed{ false };
+    std::mutex m;
+    std::wstring err;
+    std::vector<size_t> bad;                 // verifyOnly: entries that must be unpacked again
+    void Error(const std::wstring& e) { std::lock_guard<std::mutex> g(m); if (!failed.exchange(true)) err = e; }
+};
+
+static void VanillaWorker(VanillaJob* job) {
+    PartReader r;
+    if (!job->verifyOnly && !r.Open()) { job->Error(L"The game data files (.bin) cannot be opened."); return; }
+    BCRYPT_ALG_HANDLE alg = nullptr;
+    if (BCryptOpenAlgorithmProvider(&alg, BCRYPT_SHA256_ALGORITHM, nullptr, 0) != 0) { job->Error(L"SHA-256 is not available."); return; }
+    std::vector<char> buf(1 << 20);
+    static const char* d = "0123456789abcdef";
+    for (;;) {
+        if (job->failed) break;
+        size_t k = job->next++;
+        if (k >= job->list.size()) break;
+        const VanillaEntry& e = V.entries[job->list[k]];
+        std::wstring path = V.dir + L"\\" + e.rel;
+        HANDLE f;
+        if (job->verifyOnly) {
+            f = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
+            if (f == INVALID_HANDLE_VALUE) { std::lock_guard<std::mutex> g(job->m); job->bad.push_back(job->list[k]); continue; }
+        } else {
+            f = CreateFileW(path.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+            if (f == INVALID_HANDLE_VALUE && GetLastError() == ERROR_ACCESS_DENIED) {
+                SetFileAttributesW(path.c_str(), FILE_ATTRIBUTE_NORMAL);
+                f = CreateFileW(path.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+            }
+            if (f == INVALID_HANDLE_VALUE) { job->Error(L"Cannot write " + path + L" (error " + std::to_wstring(GetLastError()) + L")."); break; }
+        }
+        BCRYPT_HASH_HANDLE hh = nullptr;
+        BCryptCreateHash(alg, &hh, nullptr, 0, nullptr, 0, 0);
+        bool ok = true;
+        for (unsigned long long off = 0; off < e.size && ok;) {
+            DWORD n = (DWORD)std::min<unsigned long long>(buf.size(), e.size - off);
+            DWORD io = 0;
+            if (job->verifyOnly) ok = ReadFile(f, buf.data(), n, &io, nullptr) && io == n;
+            else ok = r.Read(e.offset + off, buf.data(), n) && WriteFile(f, buf.data(), n, &io, nullptr) && io == n;
+            if (!ok) break;
+            BCryptHashData(hh, (PUCHAR)buf.data(), n, 0);
+            off += n;
+            g_progDone += n;
+        }
+        unsigned char h[32]; char hex[65];
+        BCryptFinishHash(hh, h, 32, 0); BCryptDestroyHash(hh);
+        for (int i = 0; i < 32; ++i) { hex[i * 2] = d[h[i] >> 4]; hex[i * 2 + 1] = d[h[i] & 15]; }
+        hex[64] = 0;
+        bool match = ok && e.sha == hex;
+        if (job->verifyOnly) {
+            CloseHandle(f);
+            if (!match) { std::lock_guard<std::mutex> g(job->m); job->bad.push_back(job->list[k]); }
+            continue;
+        }
+        if (!match) {
+            CloseHandle(f); DeleteFileW(path.c_str());
+            job->Error(ok ? L"The game data in the .bin files is damaged (checksum of " + e.rel + L" differs).\n\nGet a fresh copy of the repack (.exe and .bin files)."
+                          : L"Cannot unpack " + e.rel + L" (read or write error " + std::to_wstring(GetLastError()) + L"; disk full?).");
+            break;
+        }
+        FILETIME ft; ft.dwLowDateTime = (DWORD)e.mtime; ft.dwHighDateTime = (DWORD)(e.mtime >> 32);
+        SetFileTime(f, nullptr, nullptr, &ft);   // last: a half-written file never matches the index
+        CloseHandle(f);
+    }
+    BCryptCloseAlgorithmProvider(alg, 0);
+}
+
+static bool RunVanillaJob(VanillaJob& job, unsigned long long bytes, bool ui) {
+    g_progDone = 0; g_progTotal = bytes;
+    std::thread uiThread;
+    if (ui) uiThread = std::thread(ProgressThread);
+    SYSTEM_INFO si; GetSystemInfo(&si);
+    unsigned n = std::max(2u, std::min(8u, (unsigned)si.dwNumberOfProcessors));
+    std::vector<std::thread> th;
+    for (unsigned i = 0; i < n; ++i) th.emplace_back(VanillaWorker, &job);
+    DWORD lastLog = GetTickCount();
+    for (auto& t : th) {
+        while (true) {   // join with a progress line in the log every 5 s
+            HANDLE hnd = (HANDLE)t.native_handle();
+            if (WaitForSingleObject(hnd, 1000) == WAIT_OBJECT_0) break;
+            if (GetTickCount() - lastLog >= 5000) {
+                lastLog = GetTickCount();
+                Log(L"vanilla: %.1f / %.1f GB", g_progDone.load() / 1e9, bytes / 1e9);
+            }
+        }
+        t.join();
+    }
+    if (ui) { for (int i = 0; i < 50 && !g_progWnd; ++i) Sleep(20); if (g_progWnd) PostMessageW(g_progWnd, WM_APP, 0, 0); uiThread.join(); g_progWnd = nullptr; }
+    return !job.failed;
+}
+
+static bool RemoveTree(const std::wstring& dir) {
+    WIN32_FIND_DATAW fd;
+    HANDLE f = FindFirstFileExW((dir + L"\\*").c_str(), FindExInfoBasic, &fd, FindExSearchNameMatch, nullptr, FIND_FIRST_EX_LARGE_FETCH);
+    if (f != INVALID_HANDLE_VALUE) {
+        do {
+            std::wstring n = fd.cFileName;
+            if (n == L"." || n == L"..") continue;
+            std::wstring p = dir + L"\\" + n;
+            if (fd.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) {   // never follow links
+                if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) RemoveDirectoryW(p.c_str()); else DeleteFileW(p.c_str());
+            } else if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) RemoveTree(p);
+            else { if (fd.dwFileAttributes & FILE_ATTRIBUTE_READONLY) SetFileAttributesW(p.c_str(), FILE_ATTRIBUTE_NORMAL); DeleteFileW(p.c_str()); }
+        } while (FindNextFileW(f, &fd));
+        FindClose(f);
+    }
+    return RemoveDirectoryW(dir.c_str()) != 0;
+}
+
+// Makes sure cache\vanilla\<buildid>\ holds exactly the vanilla part of this repack. Sets P.steamDir.
+// Cheap, before the updater: reference, .bin headers and the index checksum.
+static DWORD g_vanillaPrepMs = 0;
+static bool PrepareVanilla() {
+    DWORD t0 = GetTickCount();
+    std::wstring err;
+    if (!ParseVanillaRef(err)) return Fail(EXIT_SETUP, L"%s is damaged: %s.", Leaf(P.self).c_str(), err.c_str()), false;
+    if (!CheckBinParts()) return false;
+    if (!LoadVanillaIndex()) return false;
+    g_vanillaPrepMs = GetTickCount() - t0;
+    return true;
+}
+
+static bool EnsureVanilla() {
+    DWORD t0 = GetTickCount();
+    DWORD tIndex = t0;
+    std::wstring base = P.cache + L"vanilla";
+    V.dir = base + L"\\" + V.buildid;
+    P.steamDir = V.dir;
+    std::string marker = "container=" + V.container + "\r\nindex_sha256=" + V.indexSha + "\r\n";
+    std::wstring markerPath = V.dir + L"\\.repack-vanilla";
+    std::string have;
+    bool sameIndex = ReadAll(markerPath, have) && have == marker;
+    if (!sameIndex && DirExists(V.dir)) {
+        Log(L"vanilla: %s holds another vanilla part; removing it", V.dir.c_str());
+        RemoveTree(V.dir);
+    }
+    if (opt.dryRun) {
+        Log(L"vanilla: dry run, %s %s", V.dir.c_str(), sameIndex ? L"present (not checked)" : L"would be unpacked");
+        return true;
+    }
+    MakeDirs(V.dir);
+    // Quick check: size + mtime of every file (no hashing).
+    std::vector<size_t> missing;
+    unsigned long long missingBytes = 0;
+    if (sameIndex) {
+        for (size_t i = 0; i < V.entries.size(); ++i) {
+            const VanillaEntry& e = V.entries[i];
+            WIN32_FILE_ATTRIBUTE_DATA a{};
+            bool ok = GetFileAttributesExW((V.dir + L"\\" + e.rel).c_str(), GetFileExInfoStandard, &a) && !(a.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY);
+            if (ok) {
+                unsigned long long sz = ((unsigned long long)a.nFileSizeHigh << 32) | a.nFileSizeLow;
+                unsigned long long mt = ((unsigned long long)a.ftLastWriteTime.dwHighDateTime << 32) | a.ftLastWriteTime.dwLowDateTime;
+                unsigned long long diff = mt > e.mtime ? mt - e.mtime : e.mtime - mt;
+                ok = sz == e.size && diff <= 20000000ull;   // 2 s tolerance (FAT-style timestamps)
+            }
+            if (!ok) { missing.push_back(i); missingBytes += e.size; }
+        }
+    } else {
+        for (size_t i = 0; i < V.entries.size(); ++i) { missing.push_back(i); missingBytes += V.entries[i].size; }
+    }
+    DWORD tCheck = GetTickCount();
+    Log(L"vanilla: .bin + index check %lu ms, check of %zu files %lu ms: %zu to unpack (%.2f GB)",
+        g_vanillaPrepMs, V.entries.size(), tCheck - tIndex, missing.size(), missingBytes / 1e9);
+    if (opt.verifyVanilla && sameIndex) {
+        VanillaJob vj; vj.verifyOnly = true;
+        std::vector<bool> isMissing(V.entries.size(), false);
+        for (size_t i : missing) isMissing[i] = true;
+        unsigned long long bytes = 0;
+        for (size_t i = 0; i < V.entries.size(); ++i) if (!isMissing[i]) { vj.list.push_back(i); bytes += V.entries[i].size; }
+        DWORD tv = GetTickCount();
+        RunVanillaJob(vj, bytes, false);
+        Log(L"vanilla: --verify-vanilla hashed %zu files in %lu ms, %zu differ", vj.list.size(), GetTickCount() - tv, vj.bad.size());
+        for (size_t i : vj.bad) { missing.push_back(i); missingBytes += V.entries[i].size; }
+    }
+    if (!missing.empty()) {
+        ULARGE_INTEGER freeBytes{};
+        if (GetDiskFreeSpaceExW(V.dir.c_str(), &freeBytes, nullptr, nullptr) && freeBytes.QuadPart < missingBytes + (512ull << 20))
+            return Fail(EXIT_SETUP, L"Not enough free disk space to unpack the game files.\n\nNeeded: %.1f GB in %s\nFree: %.1f GB",
+                        (missingBytes + (512ull << 20)) / 1e9, V.dir.c_str(), freeBytes.QuadPart / 1e9), false;
+        if (!WriteAll(markerPath, marker.data(), marker.size()))
+            return Fail(EXIT_SETUP, L"Cannot write to %s.", V.dir.c_str()), false;
+        // Directories first (single thread), then the files in stream order with several workers.
+        std::vector<std::wstring> dirs;
+        for (size_t i : missing) { std::wstring p = Parent(V.dir + L"\\" + V.entries[i].rel); if (dirs.empty() || dirs.back() != p) dirs.push_back(p); }
+        std::sort(dirs.begin(), dirs.end()); dirs.erase(std::unique(dirs.begin(), dirs.end()), dirs.end());
+        for (auto& d : dirs) MakeDirs(d);
+        VanillaJob job; job.list = missing;
+        std::sort(job.list.begin(), job.list.end(), [](size_t a, size_t b) { return V.entries[a].offset < V.entries[b].offset; });
+        bool ui = !opt.test && !opt.quiet && !g_console && missingBytes > (256ull << 20);
+        DWORD tx = GetTickCount();
+        if (!RunVanillaJob(job, missingBytes, ui)) return Fail(EXIT_SETUP, L"%s", job.err.c_str()), false;
+        DWORD ms = GetTickCount() - tx;
+        Log(L"vanilla: unpacked %zu files (%.2f GB) in %.1f s (%.0f MB/s)", missing.size(), missingBytes / 1e9, ms / 1000.0,
+            ms ? missingBytes / 1e3 / ms : 0.0);
+    }
+    // Older vanilla parts (other builds) are our own cache: remove them.
+    WIN32_FIND_DATAW fd;
+    HANDLE f = FindFirstFileW((base + L"\\*").c_str(), &fd);
+    if (f != INVALID_HANDLE_VALUE) {
+        do {
+            std::wstring n = fd.cFileName;
+            if (n == L"." || n == L".." || !(fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) || EqI(n, V.buildid.c_str())) continue;
+            Log(L"vanilla: removing old cache %s", n.c_str());
+            RemoveTree(base + L"\\" + n);
+        } while (FindNextFileW(f, &fd));
+        FindClose(f);
+    }
+    if (!FileExists(V.dir + L"\\left4dead2.exe")) return Fail(EXIT_SETUP, L"left4dead2.exe is missing from the game data."), false;
+    Log(L"vanilla: ready in %lu ms: %s", GetTickCount() - t0, V.dir.c_str());
+    return true;
+}
+
+// ---------------------------------------------------------------- Steam client (AppID 550)
+// The game needs a running Steam client with a logged-in account that owns Left 4 Dead 2.
+// We never start Steam ourselves (the game would otherwise ask Steam to start, or fail silently).
+static bool CheckSteamRunning() {
+    if (!opt.target.empty()) return true;   // tests with a fake game
+    DWORD pid = 0, user = 0, sz = sizeof(DWORD);
+    RegGetValueW(HKEY_CURRENT_USER, L"Software\\Valve\\Steam\\ActiveProcess", L"pid", RRF_RT_REG_DWORD, nullptr, &pid, &sz);
+    sz = sizeof(DWORD);
+    RegGetValueW(HKEY_CURRENT_USER, L"Software\\Valve\\Steam\\ActiveProcess", L"ActiveUser", RRF_RT_REG_DWORD, nullptr, &user, &sz);
+    bool running = false;
+    if (pid) {
+        if (HANDLE h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid)) {
+            wchar_t img[MAX_PATH * 2]; DWORD n = MAX_PATH * 2; DWORD code = 0;
+            running = QueryFullProcessImageNameW(h, 0, img, &n) && EqI(Leaf(img), L"steam.exe") &&
+                      GetExitCodeProcess(h, &code) && code == STILL_ACTIVE;
+            CloseHandle(h);
+        }
+    }
+    if (!running && ProcessRunning(L"steam.exe", 0)) running = true;   // registry not (yet) updated
+    if (!running)
+        return Fail(EXIT_SETUP, L"Steam is not running.\n\nLeft 4 Dead 2 needs the Steam client: start Steam, log in with the account "
+                    L"that owns Left 4 Dead 2 (AppID 550), and start the game again."), false;
+    if (!user)
+        return Fail(EXIT_SETUP, L"Steam is running, but no account is logged in.\n\nLog in to Steam with the account that owns "
+                    L"Left 4 Dead 2 (AppID 550), and start the game again."), false;
+    Log(L"Steam client running (pid %lu), user logged in", pid);
+    return true;
+}
+
 // ---------------------------------------------------------------- Steam install (read-only)
 static std::vector<std::string> VdfValues(const std::string& text, const char* key) {
     std::vector<std::string> out;
@@ -511,6 +1095,14 @@ static std::vector<std::string> VdfValues(const std::string& text, const char* k
 }
 
 static bool FindSteamInstall() {
+    if (C.version == 2) {
+        // Repack with vanilla part: the game root is the unpacked copy in the cache (EnsureVanilla).
+        P.gameExe = opt.target.empty() ? P.steamDir + L"\\left4dead2.exe" : Full(opt.target);
+        Log(L"game root: %s (repack vanilla part, buildid %s)", P.steamDir.c_str(), V.buildid.c_str());
+        if (V.buildid != kExpectedBuild) Log(L"note: buildid differs from the tested build %s", kExpectedBuild);
+        if (!FileExists(P.gameExe)) return Fail(EXIT_SETUP, L"%s not found.", P.gameExe.c_str()), false;
+        return true;
+    }
     if (!opt.steamDir.empty()) {
         P.steamDir = Full(opt.steamDir);
     } else {
@@ -612,13 +1204,21 @@ static bool WantHudSafeZone() {
 
 static bool BuildGameDir() {
     std::wstring script = P.modRoot + L"\\display\\tools\\Build-DisplayOverlay.ps1";
+    // Version label: the stub's own version, unless the repack's mod part was updated to another one
+    // (then that version, without the stub's commit hash).
+    std::wstring modVer = W(L4D2MOD_VERSION);
+    bool release = L4D2MOD_RELEASE != 0;
+    if (P.repack) {
+        std::wstring v = ModVersionFromTwofly(P.modRoot);
+        if (!v.empty() && v != modVer && v.find_first_not_of(L"0123456789.-abcdefghijklmnopqrstuvwxyz") == std::wstring::npos) { modVer = v; release = true; }
+    }
     if (FileExists(script)) {
         wchar_t sys[MAX_PATH]; GetSystemDirectoryW(sys, MAX_PATH);
         std::wstring ps = std::wstring(sys) + L"\\WindowsPowerShell\\v1.0\\powershell.exe";
         std::wstring cmd = Quote(ps) + L" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File " + Quote(script) +
             L" -Vanilla " + Quote(P.steamDir) + L" -OutDir " + Quote(P.gameDir) +
-            L" -ModVersion " W(L4D2MOD_VERSION) L" -Hash " W(L4D2MOD_COMMIT);
-        if (L4D2MOD_RELEASE) cmd += L" -Release";
+            L" -ModVersion " + modVer + L" -Hash " W(L4D2MOD_COMMIT);
+        if (release) cmd += L" -Release";
         if (WantHudSafeZone()) cmd += L" -HudSafeZone";
         Log(L"display overlay: %s", cmd.c_str());
         STARTUPINFOW si{ sizeof(si) }; PROCESS_INFORMATION pi{};
@@ -833,9 +1433,18 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, LPWSTR, int) {
     OpenLogFile();
     Log(L"state root: %s", P.root.c_str());
     LoadLauncherConfig();
+    Log(L"stub features: %S", kStubFeatures);
     if (!ResolveModRoot()) return EXIT_SETUP;
+    if (C.version == 2 && !PrepareVanilla()) return EXIT_SETUP;   // .bin files present and matching?
     if (RunUpdater()) return EXIT_OK;
+    if (opt.updateOnly) { Log(L"--update-only: done, game not started"); return EXIT_OK; }
     if (!CheckModFiles()) return EXIT_SETUP;
+    if (!opt.dryRun && !CheckSteamRunning()) return EXIT_SETUP;
+    if (C.version == 2 && !EnsureVanilla()) return EXIT_SETUP;
+    if (C.version == 2 && opt.dryRun && !FileExists(P.steamDir + L"\\left4dead2.exe")) {
+        Log(L"dry run: game files not unpacked yet, game not started");
+        return EXIT_OK;
+    }
     if (!FindSteamInstall()) return EXIT_SETUP;
     if (!BuildGameDir()) return EXIT_SETUP;
     std::wstring cmdline;

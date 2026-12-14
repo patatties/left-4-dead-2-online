@@ -24,6 +24,40 @@ struct L4D2ModPayloadFooter {
 #pragma pack(pop)
 static_assert(sizeof(L4D2ModPayloadFooter) == 64, "footer must be 64 bytes");
 
+// Repack container v2 (repack with the vanilla part):
+//   <name>.exe = <stub exe bytes><mod part (zip)><vanilla reference (UTF-8 JSON)><L4D2ModContainerFooter2>
+//   <name>.bin, <name>.bin.001, ... = vanilla part: each file starts with L4D2RepackBinHeader, followed by
+//   a slice of one logical stream (all vanilla files back to back, uncompressed, then a text index).
+// The mod part and the stub can be replaced on their own (updater); the vanilla part never changes.
+#define L4D2MOD_CONTAINER2_MAGIC "L4D2MOD-PAYLOAD2"   // exactly 16 bytes
+#define L4D2MOD_BIN_MAGIC "L4D2REPACK-BIN-1"          // exactly 16 bytes
+// Compiled into every stub that understands container v2. A new stub is only accepted by the
+// updater callbacks if it contains this marker (an older stub would not find its vanilla part).
+#define L4D2MOD_STUB_FEATURES "L4D2MOD-STUB-FEATURES:container2"
+// Compiled into the redirect DLL when it accepts a game root inside ROOT\cache\vanilla\ (repack v2).
+// The repack stub only takes a new mod part (update) whose redirect DLL contains this marker.
+#define L4D2MOD_REDIRECT_FEATURES "L4D2MOD-REDIRECT-FEATURES:vanilla-in-cache"
+#pragma pack(push, 1)
+struct L4D2ModContainerFooter2 {
+    char magic[16];
+    unsigned long long modOffset, modSize;     // mod part (zip)
+    unsigned char modSha256[32];
+    unsigned long long vrefOffset, vrefSize;   // vanilla reference (JSON; may be empty)
+    unsigned char vrefSha256[32];
+    unsigned char reserved[16];
+};
+struct L4D2RepackBinHeader {
+    char magic[16];
+    unsigned char container[16];               // random id of this vanilla part build (also in the reference)
+    unsigned int partIndex, partCount;
+    unsigned long long streamOffset;           // logical stream offset of the first data byte in this file
+    unsigned long long dataSize;               // data bytes after this header
+    unsigned char reserved[8];
+};
+#pragma pack(pop)
+static_assert(sizeof(L4D2ModContainerFooter2) == 128, "footer v2 must be 128 bytes");
+static_assert(sizeof(L4D2RepackBinHeader) == 64, "bin header must be 64 bytes");
+
 namespace l4d2mod {
 
 // Splits a command line the way the MS C runtime does (quotes, backslashes),

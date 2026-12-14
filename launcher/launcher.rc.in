@@ -13,10 +13,11 @@ BEGIN
     BEGIN
       VALUE "CompanyName", "patatties"
       VALUE "FileDescription", "@L4D2MOD_PRODUCT@"
-      VALUE "FileVersion", "@L4D2MOD_VERSION@+@L4D2MOD_COMMIT@"
+      VALUE "FileVersion", "@L4D2MOD_FV_STRING@"
       VALUE "ProductName", "@L4D2MOD_PRODUCT@"
-      VALUE "ProductVersion", "@L4D2MOD_VERSION@"
-      VALUE "OriginalFilename", "left-4-dead-2.exe"
+      VALUE "ProductVersion", "@L4D2MOD_FV_STRING@"
+      VALUE "Comments", "mod @L4D2MOD_VERSION@+@L4D2MOD_COMMIT@"
+      VALUE "OriginalFilename", "@L4D2MOD_ORIGINAL_FILENAME@"
     END
   END
   BLOCK "VarFileInfo"
