@@ -23,13 +23,16 @@
 .PARAMETER ModVersion  Semver, e.g. 0.1.0-dev. Defaults to the version in ..\..\twofly.json.
 .PARAMETER Hash      Short commit hash. Defaults to git rev-parse --short HEAD of the mod repo; "nogit" if unavailable.
 .PARAMETER Release   Release build: label is "mod v<ModVersion>" without "+hash".
+.PARAMETER HudSafeZone  Also put a scripts/hudlayout.res in the VPK that keeps the HUD inside a centred
+             16:9 zone (for screens wider than 16:9; the launcher decides, see launcher.ini hud_safe_zone).
 #>
 param(
   [Parameter(Mandatory)][string]$Vanilla,
   [Parameter(Mandatory)][string]$OutDir,
   [string]$ModVersion,
   [string]$Hash,
-  [switch]$Release
+  [switch]$Release,
+  [switch]$HudSafeZone
 )
 $ErrorActionPreference = 'Stop'
 $here = Split-Path -Parent $MyInvocation.MyCommand.Path
@@ -131,46 +134,117 @@ Write-IfChanged (Join-Path $OutDir 'gameinfo.txt') ([Text.Encoding]::UTF8.GetByt
 Write-IfChanged (Join-Path $OutDir 'cfg\mod_display_defaults.cfg') ([IO.File]::ReadAllBytes((Join-Path $display 'cfg\mod_display_defaults.cfg')))
 Write-IfChanged (Join-Path $OutDir 'cfg\mod_version.cfg') ($ascii.GetBytes("// generated`r`nalias mod_version `"echo $label`"`r`n"))
 Write-IfChanged (Join-Path $OutDir 'dxvk.conf') ([IO.File]::ReadAllBytes((Join-Path $display 'dxvk.conf')))
-function Exit-NoLabel($why) { Remove-Item -Force -ErrorAction SilentlyContinue (Join-Path $OutDir 'pak01_dir.vpk'); Write-Warning "$why; no version label (gameinfo.txt, cfg and dxvk.conf are written)"; exit 2 }
+$latin1 = [Text.Encoding]::GetEncoding(28591)   # byte-transparent for the .res files
 
 # Engine search order for vanilla (first hit wins), as in the shipped gameinfo.txt.
 $order = 'update','left4dead2_dlc3','left4dead2_dlc2','left4dead2_dlc1','left4dead2'
+function Read-Vanilla($want) {
+  foreach ($d in $order) {
+    $loose = Join-Path $Vanilla "$d\$($want -replace '/','\')"
+    if (Test-Path $loose) { return ,[IO.File]::ReadAllBytes($loose) }
+    $vpk = Join-Path $Vanilla "$d\pak01_dir.vpk"
+    if (Test-Path $vpk) { $b = [L4dVpk]::Read($vpk, $want); if ($b) { return ,$b } }
+  }
+  return $null
+}
+# Braces balanced outside quotes and // comments.
+function Test-Balanced([string]$t) {
+  $depth = 0; $inQ = $false; $i = 0
+  while ($i -lt $t.Length) {
+    $c = $t[$i]
+    if ($inQ) { if ($c -eq '"') { $inQ = $false } }
+    elseif ($c -eq '"') { $inQ = $true }
+    elseif ($c -eq '/' -and $i+1 -lt $t.Length -and $t[$i+1] -eq '/') { while ($i -lt $t.Length -and $t[$i] -ne "`n") { $i++ } }
+    elseif ($c -eq '{') { $depth++ } elseif ($c -eq '}') { $depth-- }
+    $i++
+  }
+  return $depth -eq 0
+}
+
+$vpkPaths = @(); $vpkDatas = @(); $noLabel = $null
+
+# --- version label in the main menu
 $want = 'resource/ui/l4d360ui/mainmenu.res'
-$bytes = $null
-foreach ($d in $order) {
-  $loose = Join-Path $Vanilla "$d\$($want -replace '/','\')"
-  if (Test-Path $loose) { $bytes = [IO.File]::ReadAllBytes($loose); break }
-  $vpk = Join-Path $Vanilla "$d\pak01_dir.vpk"
-  if (Test-Path $vpk) { $bytes = [L4dVpk]::Read($vpk, $want); if ($bytes) { break } }
+$bytes = Read-Vanilla $want
+if (-not $bytes) { $noLabel = 'vanilla mainmenu.res not found' }
+else {
+  $text = $latin1.GetString($bytes)
+  $close = $text.LastIndexOf('}')
+  if ($close -lt 0 -or $text -notmatch '"MainMenu"') { $noLabel = 'unexpected mainmenu.res layout' }
+  else {
+    $frag = (Get-Content (Join-Path $display 'ui\mainmenu.version-label.fragment.res') -Raw).Replace('@MOD_VERSION_TEXT@', $label)
+    $patched = $text.Substring(0,$close) + "`r`n" + $frag.TrimEnd() + "`r`n" + $text.Substring($close)
+    if (-not (Test-Balanced $patched)) { $noLabel = 'patched mainmenu.res unbalanced' }
+    else { $vpkPaths += $want; $vpkDatas += ,$latin1.GetBytes($patched) }
+  }
 }
-if (-not $bytes) { Exit-NoLabel 'vanilla mainmenu.res not found' }
 
-$text = [Text.Encoding]::GetEncoding(28591).GetString($bytes)   # Latin-1: byte-transparent
-$close = $text.LastIndexOf('}')
-if ($close -lt 0 -or $text -notmatch '"MainMenu"') { Exit-NoLabel 'unexpected mainmenu.res layout' }
-$frag = (Get-Content (Join-Path $display 'ui\mainmenu.version-label.fragment.res') -Raw).Replace('@MOD_VERSION_TEXT@', $label)
-$patched = $text.Substring(0,$close) + "`r`n" + $frag.TrimEnd() + "`r`n" + $text.Substring($close)
-
-# Sanity: braces balanced outside quotes/comments.
-$depth = 0; $inQ = $false; $i = 0
-while ($i -lt $patched.Length) {
-  $c = $patched[$i]
-  if ($inQ) { if ($c -eq '"') { $inQ = $false } }
-  elseif ($c -eq '"') { $inQ = $true }
-  elseif ($c -eq '/' -and $i+1 -lt $patched.Length -and $patched[$i+1] -eq '/') { while ($i -lt $patched.Length -and $patched[$i] -ne "`n") { $i++ } }
-  elseif ($c -eq '{') { $depth++ } elseif ($c -eq '}') { $depth-- }
-  $i++
+# --- HUD safe zone (16:9, centred) for screens wider than 16:9
+# HUD positions are in 640x480 "proportional" units scaled by the screen height, so a 16:9 screen is
+# 853 units wide (half: 427). Elements anchored to the left edge ("xpos" "N") or the right edge
+# ("rN") are re-anchored to the centre ("c-(427-N)" / "c(427-N)"); full-width panels ("wide" "fN")
+# become 853-N wide. Full-screen effects (wide 640: crosshair, scope, blood, ...) and centred
+# elements stay as they are. Only top-level element keys change; nested blocks are untouched.
+function Convert-HudSafeZone([string]$text) {
+  $half = 427; $full = 853
+  $lines = $text -split "`n"
+  $depth = 0; $start = -1; $changed = 0
+  for ($i = 0; $i -lt $lines.Count; $i++) {
+    $code = ($lines[$i] -replace '"[^"]*"', '""') -replace '//.*$', ''
+    $open = ([regex]::Matches($code, '\{')).Count; $shut = ([regex]::Matches($code, '\}')).Count
+    if ($depth -eq 1 -and $open -gt 0) { $start = $i }
+    $depth += $open - $shut
+    if ($depth -eq 1 -and $shut -gt 0 -and $start -ge 0) {
+      # element block: lines $start..$i
+      $d = 0; $top = @(); $fullScreen = $false; $rightAnchored = $false
+      for ($k = $start; $k -le $i; $k++) {
+        $c2 = ($lines[$k] -replace '"[^"]*"', '""') -replace '//.*$', ''
+        $d += ([regex]::Matches($c2, '\{')).Count
+        if ($d -eq 1) { $top += $k; if ($lines[$k] -match '^\s*"wide"\s+"640"') { $fullScreen = $true }; if ($lines[$k] -match '^\s*"xpos"\s+"r') { $rightAnchored = $true } }
+        $d -= ([regex]::Matches($c2, '\}')).Count
+      }
+      # A 640-wide panel anchored to the right edge (pickup history) is moved like any other.
+      if (-not $fullScreen -or $rightAnchored) {
+        foreach ($k in $top) {
+          $m = [regex]::Match($lines[$k], '^(\s*"xpos"\s+")([^"]*)(".*)$')
+          if ($m.Success) {
+            $v = $m.Groups[2].Value; $n = $null
+            if ($v -match '^(\d+)$') { $n = [int]$Matches[1] - $half }
+            elseif ($v -match '^r(\d+)$') { $n = $half - [int]$Matches[1] }
+            if ($null -ne $n) {
+              $lines[$k] = $m.Groups[1].Value + "c$n" + $m.Groups[3].Value; $changed++
+            }
+          }
+          $m = [regex]::Match($lines[$k], '^(\s*"wide"\s+")f(\d+)(".*)$')
+          if ($m.Success) { $lines[$k] = $m.Groups[1].Value + ($full - [int]$m.Groups[2].Value) + $m.Groups[3].Value; $changed++ }
+        }
+      }
+      $start = -1
+    }
+  }
+  if ($depth -ne 0 -or $changed -lt 10) { return $null }   # unexpected layout: keep vanilla
+  return ($lines -join "`n")
 }
-if ($depth -ne 0) { Exit-NoLabel "patched mainmenu.res unbalanced ($depth)" }
+$hudWant = 'scripts/hudlayout.res'
+if ($HudSafeZone) {
+  $hb = Read-Vanilla $hudWant
+  $hud = if ($hb) { Convert-HudSafeZone ($latin1.GetString($hb)) } else { $null }
+  if ($hud -and (Test-Balanced $hud)) { $vpkPaths += $hudWant; $vpkDatas += ,$latin1.GetBytes($hud); Write-Host 'hud safe zone 16:9: on' }
+  else { Write-Warning 'hud safe zone: vanilla hudlayout.res not found or unexpected; HUD stays vanilla' }
+}
 
-# This engine branch reads VPK content before loose files, so the patched menu goes into our own
+# This engine branch reads VPK content before loose files, so our files go into our own
 # pak01_dir.vpk (mounted first, because our directory is the first search path).
-$menuBytes = [Text.Encoding]::GetEncoding(28591).GetBytes($patched)
-$vpkBytes = [L4dVpk]::Build([string[]]@($want), [byte[][]]@(,$menuBytes))
-Write-IfChanged (Join-Path $OutDir 'pak01_dir.vpk') $vpkBytes
-$check = [L4dVpk]::Read((Join-Path $OutDir 'pak01_dir.vpk'), $want)
-if (-not $check -or ($check -join ',') -ne ($menuBytes -join ',')) { Remove-Item -Force (Join-Path $OutDir 'pak01_dir.vpk'); Exit-NoLabel 'pak01_dir.vpk read-back failed' }
+$vpkFile = Join-Path $OutDir 'pak01_dir.vpk'
+if ($vpkPaths.Count -gt 0) {
+  Write-IfChanged $vpkFile ([L4dVpk]::Build([string[]]$vpkPaths, [byte[][]]$vpkDatas))
+  for ($j = 0; $j -lt $vpkPaths.Count; $j++) {
+    $check = [L4dVpk]::Read($vpkFile, $vpkPaths[$j])
+    if (-not $check -or ($check -join ',') -ne ($vpkDatas[$j] -join ',')) { Remove-Item -Force $vpkFile; $noLabel = 'pak01_dir.vpk read-back failed'; break }
+  }
+} elseif (Test-Path $vpkFile) { Remove-Item -Force $vpkFile }
 $loose = Join-Path $OutDir 'resource\ui\l4d360ui\mainmenu.res'   # older builds wrote a loose file
 if (Test-Path $loose) { Remove-Item -Force $loose }
+if ($noLabel) { Write-Warning "$noLabel; no version label (gameinfo.txt, cfg and dxvk.conf are written)"; exit 2 }
 Write-Host "overlay ok: $label -> $OutDir"
 exit 0

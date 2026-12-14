@@ -23,9 +23,13 @@ param(
   [string]$LauncherArgs = '',
   [string]$Documents = '',
   [switch]$Trace,
-  [switch]$StackDump
+  [switch]$StackDump,
+  # Extra steps after the main-menu shots, each "seconds|console command" (seconds = wait before the
+  # command). Each command runs exactly once (alias guard), e.g. "0|jpeg","5|map c1m1_hotel","90|jpeg".
+  [string[]]$Steps = @()
 )
 $ErrorActionPreference = 'Stop'
+$Steps = @($Steps | ForEach-Object { $_ -split ';;' } | Where-Object { $_ })   # -File passes one string: allow "a;;b"
 $repo = (Resolve-Path "$PSScriptRoot\..\..").Path
 if (-not $Launcher) { $Launcher = "$repo\build\native\package\launcher\left-4-dead-2.exe" }
 $steamDir = 'C:\Program Files (x86)\Steam\steamapps\common\Left 4 Dead 2'
@@ -69,6 +73,14 @@ if ((Test-Path $autoexec) -and -not ((Get-Content -Raw $autoexec) -match "mod_te
 [IO.File]::WriteAllText($autoexec, "echo mod_test poll loaded`r`nalias mod_test_poll `"wait 30; exec mod_test_cmd.cfg; mod_test_poll`"`r`nmod_test_poll`r`n")
 [IO.File]::WriteAllText($cmdCfg, "")
 function Send-EngineCmd($text, [int]$holdMs = 250) { [IO.File]::WriteAllText($cmdCfg, "$text`r`n"); Start-Sleep -Milliseconds $holdMs; [IO.File]::WriteAllText($cmdCfg, "") }
+# Runs a console command exactly once: the poll execs the cmd file every few frames, so a plain
+# command would repeat. Phase 1 defines a one-shot alias, phase 2 calls it and empties it.
+function Send-EngineOnce($text) {
+  $id = Get-Random -Maximum 1000000
+  [IO.File]::WriteAllText($cmdCfg, "alias mod_once_$id `"$text`"`r`n"); Start-Sleep -Milliseconds 400
+  [IO.File]::WriteAllText($cmdCfg, "mod_once_$id`r`nalias mod_once_$id `"`"`r`n"); Start-Sleep -Milliseconds 400
+  [IO.File]::WriteAllText($cmdCfg, "")
+}
 if (Test-Path $ctl) { Remove-Item $ctl }
 if ($Trace) { $env:L4D2MOD_TRACE = '1' } else { Remove-Item Env:L4D2MOD_TRACE -ErrorAction SilentlyContinue }
 $split = { param($s) @($s -split '\s+' | Where-Object { $_ }) }
@@ -102,8 +114,15 @@ foreach ($s in 12, 22, $MenuWait, ($MenuWait + 10)) {
   if ($hwnd -ne [IntPtr]::Zero -and [Win]::Shot($hwnd, $f)) { $shots += $f; Write-Host "screenshot $f (responding: $($gp.Responding))" }
   if ($StackDump) { Add-Content $ctl 'stack' }
 }
+foreach ($st in $Steps) {
+  if ($gp.HasExited) { break }
+  $sec, $cmd = $st -split '\|', 2
+  Start-Sleep -Seconds ([int]$sec)
+  if ($gp.HasExited) { break }
+  Send-EngineOnce $cmd; Write-Host "step: $cmd"
+}
 # Engine screenshot, then quit through the console (clean exit writes config.cfg/video.txt).
-if (-not $gp.HasExited) { Send-EngineCmd 'jpeg'; Write-Host 'requested engine screenshot (jpeg)' }
+if (-not $gp.HasExited) { Send-EngineOnce 'jpeg'; Write-Host 'requested engine screenshot (jpeg)' }
 if (-not $gp.HasExited) { [IO.File]::WriteAllText($cmdCfg, "quit`r`n"); Write-Host 'requested quit via console' }
 if (-not $gp.WaitForExit(30000)) { Add-Content $ctl 'close'; Write-Host 'requested close via test hook' }
 if (-not $gp.WaitForExit(15000)) { Write-Host "stopping own game pid $($gp.Id)"; Stop-Process -Id $gp.Id -Force; $closed = 'killed' } else { $closed = 'clean' }

@@ -20,4 +20,5 @@ Status: early development, no playable release yet.
 | `updates` | `on` | `off` skips the update check (e.g. while testing) |
 | `fps_max` | `0` | frame cap passed on every start (`+fps_max`); 0 = uncapped |
 | `vpk_association` | `0` | `0`: the game never asks to register `.vpk` addon files (`+cl_ignore_vpk_assocation 1`). `1`: vanilla behaviour, the main menu runs `bin\addoninstaller.exe /register` as administrator, which shows a Windows UAC prompt. |
+| `hud_safe_zone` | `16:9` | `16:9`: on screens wider than 16:9 (21:9, 32:9) the HUD (team status, weapons, health, kill feed, chat, ...) is kept inside a centred 16:9 zone instead of the screen edges. The launcher decides per start from `-w`/`-h`, then the saved resolution in `video.txt`, then the desktop. `off`: vanilla HUD. |
 | `extra_args` | empty | extra game arguments; `-secure` and `-game` are refused |

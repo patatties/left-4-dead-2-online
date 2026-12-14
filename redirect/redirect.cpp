@@ -214,7 +214,28 @@ bool MapPath(const std::wstring& full, Op op, std::wstring& out, bool& deny) {
     deny = false;
     bool inGame = StartsWithI(full, g.gamedir);
     bool inSteam = !inGame && StartsWithI(full, g.steamdir);
-    if (!inGame && !inSteam) return false;
+    if (!inGame && !inSteam) {
+        // GAME_ROOT is the parent of our game dir (cache\game\). The engine resolves some vanilla
+        // files relative to it, e.g. the sv_consistency check of "left4dead2_dlc1/pak01_dir.vpk".
+        // Reads/finds of files that do not exist there fall through to the Steam folder, read-only.
+        if (op != OpRead && op != OpFind) return false;
+        size_t cut = g.gamedir.find_last_of(L'\\', g.gamedir.size() - 2);
+        if (cut == std::wstring::npos) return false;
+        std::wstring root = g.gamedir.substr(0, cut + 1);
+        if (!StartsWithI(full, root) || full.size() <= root.size()) return false;
+        std::wstring rel = full.substr(root.size());
+        std::wstring dst = g.steamdir + rel;
+        if (op == OpRead) {
+            if (Exists(full) || !Exists(dst)) return false;
+        } else {
+            size_t c2 = full.find_last_of(L'\\');
+            if (c2 != std::wstring::npos && Exists(full.substr(0, c2))) return false;
+            size_t c3 = dst.find_last_of(L'\\');
+            if (c3 == std::wstring::npos || !Exists(dst.substr(0, c3))) return false;
+        }
+        out = dst;
+        return true;
+    }
     std::wstring rel = full.substr(inGame ? g.gamedir.size() : g.steamdir.size());
     while (!rel.empty() && rel.back() == L'\\') rel.pop_back();
     if (rel.empty()) return false;

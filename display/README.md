@@ -28,6 +28,11 @@ Own files only. No Valve files are stored here. Nothing is ever written into the
    after that the player's own choice applies.
 4b. The version label is written into `<OutDir>\pak01_dir.vpk` (not as a loose file): this engine branch reads VPK
    content before loose files, so a loose `resource\ui\l4d360ui\mainmenu.res` would never be used.
+4c. With `-HudSafeZone` (the launcher passes it when `hud_safe_zone=16:9` and the screen is wider than 16:9) the
+   same VPK also holds `scripts/hudlayout.res`, derived from the vanilla file at start: elements anchored to the
+   left (`xpos N`) or right (`rN`) edge are re-anchored to the centre (`c-(427-N)` / `c(427-N)`, 427 = half of
+   a 16:9 screen in proportional units) and full-width panels (`wide fN`) become `853-N` wide. Full-screen
+   effects (wide 640) and centred elements stay. No Valve text in the repo.
 4. Environment for the game process: `__COMPAT_LAYER=HighDpiAware` (the exe has no DPI manifest), `DXVK_CONFIG_FILE`
    (`<OutDir>\dxvk.conf`), `DXVK_STATE_CACHE_PATH` (`My Games\...\cache\dxvk`), `DXVK_LOG_PATH` (`My Games\...\logs\dxvk`).
 5. Window mode from `launch_args_optional` (`launcher.ini` window=borderless|windowed|fullscreen|game); `-vulkan` is the

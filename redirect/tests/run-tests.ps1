@@ -19,9 +19,10 @@ foreach ($f in $Launcher, $fake) { if (-not (Test-Path $f)) { throw "missing $f 
 if (Test-Path $TestEnv) { Remove-Item -Recurse -Force $TestEnv }
 $steam = "$TestEnv\steam\Left 4 Dead 2"
 $docs = "$TestEnv\Documents"
-New-Item -ItemType Directory -Force "$steam\left4dead2\cfg", $docs | Out-Null
+New-Item -ItemType Directory -Force "$steam\left4dead2\cfg", "$steam\left4dead2_dlc1", $docs | Out-Null
 [IO.File]::WriteAllText("$steam\left4dead2.exe", 'placeholder, never started')
 [IO.File]::WriteAllText("$steam\left4dead2\cfg\existing.cfg", 'orig')
+[IO.File]::WriteAllText("$steam\left4dead2_dlc1\pak01_dir.vpk", 'vpk')
 [IO.File]::WriteAllText("$steam\left4dead2\cfg\config_default.cfg", 'default')
 function TreeHash($d) { (Get-ChildItem -Recurse -File $d | Sort-Object FullName | ForEach-Object { "$($_.FullName)|$((Get-FileHash $_.FullName).Hash)" }) -join "`n" }
 $steamBefore = TreeHash $steam

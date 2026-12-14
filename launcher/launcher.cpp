@@ -296,7 +296,7 @@ static bool ResolveStateRoot() {
 }
 
 // ---------------------------------------------------------------- launcher config
-struct LauncherConfig { std::wstring renderer, window, updates, extraArgs, fpsMax, vpkAssoc; } cfg;
+struct LauncherConfig { std::wstring renderer, window, updates, extraArgs, fpsMax, vpkAssoc, hudSafeZone; } cfg;
 
 static void LoadLauncherConfig() {
     std::wstring ini = P.config + L"launcher.ini";
@@ -315,6 +315,9 @@ static void LoadLauncherConfig() {
             "; vpk_association: 1 = let the game register .vpk files (runs bin\\addoninstaller.exe as\r\n"
             ";   administrator = a UAC prompt); 0 = never ask (default)\r\n"
             "vpk_association=0\r\n"
+            "; hud_safe_zone: 16:9 = on screens wider than 16:9 keep the HUD in a centred 16:9 zone\r\n"
+            ";   (default); off = vanilla HUD at the screen edges\r\n"
+            "hud_safe_zone=16:9\r\n"
             "; extra game arguments, e.g. -console\r\n"
             "extra_args=\r\n";
         WriteAll(ini, def, strlen(def));
@@ -326,6 +329,7 @@ static void LoadLauncherConfig() {
     GetPrivateProfileStringW(L"launcher", L"extra_args", L"", buf, 1024, ini.c_str()); cfg.extraArgs = buf;
     GetPrivateProfileStringW(L"launcher", L"fps_max", L"0", buf, 1024, ini.c_str()); cfg.fpsMax = buf;
     GetPrivateProfileStringW(L"launcher", L"vpk_association", L"0", buf, 1024, ini.c_str()); cfg.vpkAssoc = buf;
+    GetPrivateProfileStringW(L"launcher", L"hud_safe_zone", L"16:9", buf, 1024, ini.c_str()); cfg.hudSafeZone = buf;
     if (cfg.fpsMax.empty() || cfg.fpsMax.find_first_not_of(L"0123456789") != std::wstring::npos) {
         Log(L"fps_max '%s' is not a number, using 0", cfg.fpsMax.c_str());
         cfg.fpsMax = L"0";
@@ -567,6 +571,45 @@ static std::wstring ReadDisplayWindowArgs(const std::wstring& mode, std::vector<
     return L"";
 }
 
+// Screen size the game will most likely use: -w/-h from the game arguments or launcher.ini extra_args,
+// else the saved resolution in config\cfg\video.txt, else the desktop. Returns false if unknown.
+static bool GuessGameSize(int& w, int& h) {
+    w = h = 0;
+    std::vector<std::wstring> a = opt.gameArgs;
+    for (auto& e : l4d2mod::SplitCommandLine(cfg.extraArgs.c_str())) a.push_back(e);
+    for (size_t i = 0; i + 1 < a.size(); i++) {
+        if (EqI(a[i], L"-w") || EqI(a[i], L"-width")) w = _wtoi(a[i + 1].c_str());
+        if (EqI(a[i], L"-h") || EqI(a[i], L"-height")) h = _wtoi(a[i + 1].c_str());
+    }
+    if (w > 0 && h > 0) return true;
+    std::string v;
+    if (ReadAll(P.config + L"cfg\\video.txt", v)) {
+        auto num = [&](const char* key) {
+            size_t p = v.find(key);
+            if (p == std::string::npos) return 0;
+            p = v.find('"', p + strlen(key) + 1);
+            return p == std::string::npos ? 0 : atoi(v.c_str() + p + 1);
+        };
+        int vw = num("\"setting.defaultres\""), vh = num("\"setting.defaultresheight\"");
+        if (vw > 0 && vh > 0) { w = vw; h = vh; return true; }
+    }
+    DEVMODEW dm{}; dm.dmSize = sizeof(dm);
+    if (EnumDisplaySettingsW(nullptr, ENUM_CURRENT_SETTINGS, &dm)) { w = (int)dm.dmPelsWidth; h = (int)dm.dmPelsHeight; return true; }
+    return false;
+}
+
+// HUD safe zone: only on screens wider than 16:9 (the patched layout would push the HUD off a
+// 16:10 or 4:3 screen). launcher.ini hud_safe_zone=off keeps the vanilla HUD.
+static bool WantHudSafeZone() {
+    if (EqI(cfg.hudSafeZone, L"off")) { Log(L"hud safe zone: off (launcher.ini)"); return false; }
+    if (!EqI(cfg.hudSafeZone, L"16:9")) Log(L"hud_safe_zone '%s' unknown, using 16:9", cfg.hudSafeZone.c_str());
+    int w, h;
+    if (!GuessGameSize(w, h)) { Log(L"hud safe zone: screen size unknown, vanilla HUD"); return false; }
+    bool on = (long long)w * 9 > (long long)h * 16 + h / 50;   // wider than 16:9 (small tolerance)
+    Log(L"hud safe zone: %s (%dx%d)", on ? L"16:9" : L"not needed", w, h);
+    return on;
+}
+
 static bool BuildGameDir() {
     std::wstring script = P.modRoot + L"\\display\\tools\\Build-DisplayOverlay.ps1";
     if (FileExists(script)) {
@@ -576,6 +619,7 @@ static bool BuildGameDir() {
             L" -Vanilla " + Quote(P.steamDir) + L" -OutDir " + Quote(P.gameDir) +
             L" -ModVersion " W(L4D2MOD_VERSION) L" -Hash " W(L4D2MOD_COMMIT);
         if (L4D2MOD_RELEASE) cmd += L" -Release";
+        if (WantHudSafeZone()) cmd += L" -HudSafeZone";
         Log(L"display overlay: %s", cmd.c_str());
         STARTUPINFOW si{ sizeof(si) }; PROCESS_INFORMATION pi{};
         std::vector<wchar_t> buf(cmd.begin(), cmd.end()); buf.push_back(0);
