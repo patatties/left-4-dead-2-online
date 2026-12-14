@@ -25,6 +25,7 @@
 #include <cstdarg>
 #include <cstdio>
 #include <algorithm>
+#include <unordered_set>
 #include <intrin.h>
 #include "l4d2mod_shared.h"
 
@@ -162,6 +163,16 @@ void Log(const wchar_t* fmt, ...) {
     LeaveCriticalSection(&g_logLock);
 }
 
+// Redirect lines are logged once per (function, path): the engine re-reads the same cfg files often.
+void LogOnce(const wchar_t* fn, const std::wstring& from, const std::wstring& to) {
+    static std::unordered_set<std::wstring> seen;
+    std::wstring key = std::wstring(fn) + L"|" + from;
+    EnterCriticalSection(&g_logLock);
+    bool fresh = seen.size() < 20000 && seen.insert(key).second;
+    LeaveCriticalSection(&g_logLock);
+    if (fresh) Log(L"%s %s -> %s", fn, from.c_str(), to.c_str());
+}
+
 // ---------------------------------------------------------------- mapping
 enum Op {
     OpRead,           // open/stat for reading
@@ -275,7 +286,7 @@ bool Resolve(const wchar_t* path, Op op, std::wstring& out, bool& deny, const wc
     bool r = FullPath(path, full) && MapPath(full, op, out, deny);
     if (r) {
         if (op != OpRead && op != OpFind) EnsureParent(out);
-        Log(L"%s %s -> %s", fn, full.c_str(), out.c_str());
+        LogOnce(fn, full, out);
     } else if (g_trace && !full.empty() && !deny &&
                (op != OpRead && op != OpFind || ContainsI(full, L"gameinfo") || ContainsI(full, L"steam.inf"))) {
         Log(L"trace %s op=%d %s", fn, (int)op, full.c_str());

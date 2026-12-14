@@ -63,16 +63,18 @@ $ctl = "$root\cache\testhook.txt"
 # writes "jpeg" (engine screenshot of exactly the game frame, incl. menu) and later "quit" into it.
 $cmdCfg = "$root\config\cfg\mod_test_cmd.cfg"
 New-Item -ItemType Directory -Force "$root\config\cfg" | Out-Null
-[IO.File]::WriteAllText("$root\config\cfg\mod_test.cfg", "echo mod_test.cfg loaded`r`nalias mod_test_poll `"wait 30; exec mod_test_cmd.cfg; mod_test_poll`"`r`nmod_test_poll`r`n")
+$autoexec = "$root\config\cfg\autoexec.cfg"
+if ((Test-Path $autoexec) -and -not ((Get-Content -Raw $autoexec) -match "mod_test_poll")) { Write-Host "refusing to overwrite a user autoexec.cfg: $autoexec"; exit 3 }
+# Started from autoexec.cfg (valve.rc runs it): the engine keeps only one +exec from the command line.
+[IO.File]::WriteAllText($autoexec, "echo mod_test poll loaded`r`nalias mod_test_poll `"wait 30; exec mod_test_cmd.cfg; mod_test_poll`"`r`nmod_test_poll`r`n")
 [IO.File]::WriteAllText($cmdCfg, "")
-function Send-EngineCmd($text, [int]$holdMs = 700) { [IO.File]::WriteAllText($cmdCfg, "$text`r`n"); Start-Sleep -Milliseconds $holdMs; [IO.File]::WriteAllText($cmdCfg, "") }
+function Send-EngineCmd($text, [int]$holdMs = 250) { [IO.File]::WriteAllText($cmdCfg, "$text`r`n"); Start-Sleep -Milliseconds $holdMs; [IO.File]::WriteAllText($cmdCfg, "") }
 if (Test-Path $ctl) { Remove-Item $ctl }
 if ($Trace) { $env:L4D2MOD_TRACE = '1' } else { Remove-Item Env:L4D2MOD_TRACE -ErrorAction SilentlyContinue }
 $split = { param($s) @($s -split '\s+' | Where-Object { $_ }) }
 $args2 = @('--test', '--no-update', '--quiet') + (& $split $LauncherArgs)
 if ($Documents) { $args2 += @('--documents', "`"$docs`"") }
 $args2 += & $split $GameArgs
-$args2 += @('+exec', 'mod_test.cfg')
 $t0 = Get-Date
 $lp = Start-Process -FilePath $Launcher -ArgumentList $args2 -PassThru
 Write-Host "launcher pid $($lp.Id): $args2"

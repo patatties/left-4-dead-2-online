@@ -612,28 +612,6 @@ static bool BuildGameDir() {
     return true;
 }
 
-// First start leaves vsync to -forcenovsync (mat_vsync is not a cvar in this build). Once the engine has
-// written config\cfg\video.txt, set setting.mat_vsync "0" in it ONE time; after that it is the player's.
-static void ApplyVsyncDefaultOnce() {
-    std::wstring video = P.config + L"cfg\\video.txt", marker = P.config + L"cfg\\.mod_vsync_default_done";
-    if (FileExists(marker) || !FileExists(video)) return;
-    std::string t;
-    if (!ReadAll(video, t)) return;
-    size_t k = t.find("\"setting.mat_vsync\"");
-    if (k != std::string::npos) {
-        size_t q1 = t.find('"', k + 19), q2 = q1 == std::string::npos ? q1 : t.find('"', q1 + 1);
-        if (q2 != std::string::npos && q2 > q1) t.replace(q1, q2 - q1 + 1, "\"0\"");
-    } else {
-        size_t close = t.rfind('}');
-        if (close == std::string::npos) return;
-        t.insert(close, "\t\"setting.mat_vsync\"\t\t\"0\"\r\n");
-    }
-    if (WriteAll(video, t.data(), t.size())) {
-        WriteAll(marker, "", 0);
-        Log(L"video.txt: setting.mat_vsync set to 0 (one time)");
-    }
-}
-
 static void SeedTestCloudChoice() {
     std::wstring reg = P.config + L"registry.txt";
     std::string t;
@@ -657,7 +635,6 @@ static bool BuildCommandLine(std::wstring& cmdline) {
         args.push_back(L"-vulkan");
     }
     bool firstRun = !FileExists(P.config + L"cfg\\config.cfg") && !FileExists(P.gameDir + L"\\cfg\\config.cfg");
-    if (!firstRun && !opt.dryRun) ApplyVsyncDefaultOnce();
     args.push_back(L"+fps_max"); args.push_back(cfg.fpsMax);   // not saved by the game: pass every start
     // The main menu runs bin\addoninstaller.exe /register (requireAdministrator) when .vpk has no file
     // association; CreateProcess fails with 740 and gameui retries with ShellExecute "runas" = a UAC
@@ -665,7 +642,11 @@ static bool BuildCommandLine(std::wstring& cmdline) {
     // Tests always keep it off.
     if (opt.test || cfg.vpkAssoc != L"1") { args.push_back(L"+cl_ignore_vpk_assocation"); args.push_back(L"1"); }
     if (opt.test) {
-        for (auto* a : { L"-windowed", L"-w", L"1280", L"-h", L"720", L"-nosound" }) args.push_back(a);
+        // Small window by default; a test may choose its own size with -w/-h (e.g. an ultrawide check).
+        bool ownSize = false;
+        for (auto& g : opt.gameArgs) if (EqI(g, L"-w") || EqI(g, L"-h") || EqI(g, L"-width") || EqI(g, L"-height")) ownSize = true;
+        args.push_back(L"-windowed"); args.push_back(L"-nosound");
+        if (!ownSize) for (auto* a : { L"-w", L"1280", L"-h", L"720" }) args.push_back(a);
         // Test only: answer the one-time "Welcome to the Steam Cloud" dialog in advance with "do not
         // sync" (the engine reads HKCU\Software\Valve\Steam\Apps\550 "Cloud", which the redirect layer
         // serves from config\registry.txt). Players see the dialog and choose themselves.
@@ -688,10 +669,11 @@ static bool BuildCommandLine(std::wstring& cmdline) {
             args.insert(args.end(), w.begin(), w.end());
         }
     }
-    if (firstRun) {
-        args.push_back(L"-forcenovsync");
-        args.push_back(L"+exec"); args.push_back(L"mod_display_defaults.cfg");
-    }
+    // vsync: "mat_vsync" is not a console variable in this build but setting.mat_vsync in video.txt,
+    // and the engine only writes config\cfg\video.txt when the player saves video options. Until then
+    // -forcenovsync keeps vsync off; after that the player's own choice in video.txt applies.
+    if (!FileExists(P.config + L"cfg\\video.txt")) args.push_back(L"-forcenovsync");
+    if (firstRun) { args.push_back(L"+exec"); args.push_back(L"mod_display_defaults.cfg"); }
     std::vector<std::wstring> user = opt.gameArgs;
     for (auto& e : l4d2mod::SplitCommandLine(cfg.extraArgs.c_str())) user.push_back(e);
     for (auto& a : user) {

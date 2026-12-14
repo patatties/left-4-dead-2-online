@@ -7,7 +7,7 @@ Own files only. No Valve files are stored here. Nothing is ever written into the
 | `tools/Build-DisplayOverlay.ps1` | Builds the overlay game dir from the vanilla install (read-only) |
 | `ui/mainmenu.version-label.fragment.res` | Our label control, patched into the vanilla main menu at build time |
 | `gameinfo.template.txt` | Own gameinfo: our dir first, then vanilla paths by absolute path |
-| `cfg/mod_display_defaults.cfg` | First-run defaults (`fps_max 0`, `mat_vsync 0`, `fov_desired 90`) |
+| `cfg/mod_display_defaults.cfg` | First-run defaults (`fov_desired 90`; fps and vsync are handled by the launcher) |
 | `dxvk.conf` | DXVK options for `-vulkan` |
 | `display.json` | Machine-readable summary of what the launcher passes |
 
@@ -22,9 +22,12 @@ Own files only. No Valve files are stored here. Nothing is ever written into the
    `fps_max` is not saved in config.cfg, so it is passed on every start (`launcher.ini`, default 0 = uncapped).
    The launcher also passes `+cl_ignore_vpk_assocation 1` unless `launcher.ini` has `vpk_association=1` (see the main README).
 3. First run only (no `config.cfg` in `My Games\Left 4 Dead 2\config\cfg\`; the redirect layer moves the game's `cfg\`
-   there): add `-w <W> -h <H> -freq <Hz>` (primary monitor), `-forcenovsync` and `+exec mod_display_defaults.cfg`.
-   Once the engine has written `config\cfg\video.txt`, the launcher sets `setting.mat_vsync "0"` in it one time
-   (`mat_vsync` is not a console variable in this build). Players can change it again in Video options.
+   there): add `-w <W> -h <H> -freq <Hz>` (primary monitor) and `+exec mod_display_defaults.cfg`.
+   vsync: `mat_vsync` is not a console variable in this build; it is `setting.mat_vsync` in `video.txt`, which the engine
+   only writes when the player saves Video options. Until `config\cfg\video.txt` exists the launcher adds `-forcenovsync`;
+   after that the player's own choice applies.
+4b. The version label is written into `<OutDir>\pak01_dir.vpk` (not as a loose file): this engine branch reads VPK
+   content before loose files, so a loose `resource\ui\l4d360ui\mainmenu.res` would never be used.
 4. Environment for the game process: `__COMPAT_LAYER=HighDpiAware` (the exe has no DPI manifest), `DXVK_CONFIG_FILE`
    (`<OutDir>\dxvk.conf`), `DXVK_STATE_CACHE_PATH` (`My Games\...\cache\dxvk`), `DXVK_LOG_PATH` (`My Games\...\logs\dxvk`).
 5. Window mode from `launch_args_optional` (`launcher.ini` window=borderless|windowed|fullscreen|game); `-vulkan` is the

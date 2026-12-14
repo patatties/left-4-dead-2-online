@@ -5,8 +5,8 @@
   "game_dir": "%DOCUMENTS%\\My Games\\Left 4 Dead 2\\cache\\game\\left4dead2",
   "first_run_check": "%DOCUMENTS%\\My Games\\Left 4 Dead 2\\config\\cfg\\config.cfg",
   "launch_args_always": ["-insecure", "-game", "<game_dir>", "-novid", "+fps_max", "<launcher.ini fps_max, default 0>"],
-  "launch_args_first_run": ["-w", "<native_width>", "-h", "<native_height>", "-freq", "<native_hz>", "-forcenovsync", "+exec", "mod_display_defaults.cfg"],
-  "after_first_run": { "video.txt": { "setting.mat_vsync": "0" } },
+  "launch_args_first_run": ["-w", "<native_width>", "-h", "<native_height>", "-freq", "<native_hz>", "+exec", "mod_display_defaults.cfg"],
+  "launch_args_until_video_txt": ["-forcenovsync"],
   "launch_args_optional": { "borderless": ["-windowed", "-noborder"], "windowed": ["-windowed"], "fullscreen": ["-fullscreen"], "vulkan": ["-vulkan"] },
   "env": {
     "__COMPAT_LAYER": "HighDpiAware",

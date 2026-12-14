@@ -83,6 +83,40 @@ public static class L4dVpk {
     }
     return null;
   }
+  // Builds a v1 _dir.vpk holding the given files (lowercase, forward slashes), data inside the
+  // _dir file (archive index 0x7FFF). Needed because this engine branch reads VPK content before
+  // loose files: a loose override in our game dir is never used.
+  public static byte[] Build(string[] paths, byte[][] datas){
+    var tree=new MemoryStream(); var tw=new BinaryWriter(tree); var blob=new MemoryStream();
+    Action<string> S = s => { tw.Write(Encoding.ASCII.GetBytes(s)); tw.Write((byte)0); };
+    var byExt=new SortedDictionary<string,SortedDictionary<string,List<int>>>(StringComparer.Ordinal);
+    for(int i=0;i<paths.Length;i++){
+      string p=paths[i].ToLowerInvariant(); int sl=p.LastIndexOf('/');
+      string dir=sl<0?" ":p.Substring(0,sl); string file=p.Substring(sl+1); int dot=file.LastIndexOf('.');
+      string ext=dot<0?" ":file.Substring(dot+1);
+      if(!byExt.ContainsKey(ext)) byExt[ext]=new SortedDictionary<string,List<int>>(StringComparer.Ordinal);
+      if(!byExt[ext].ContainsKey(dir)) byExt[ext][dir]=new List<int>();
+      byExt[ext][dir].Add(i);
+    }
+    foreach(var e in byExt){ S(e.Key);
+      foreach(var d in e.Value){ S(d.Key);
+        foreach(int i in d.Value){
+          string file=paths[i].ToLowerInvariant(); file=file.Substring(file.LastIndexOf('/')+1);
+          int dot=file.LastIndexOf('.'); S(dot<0?file:file.Substring(0,dot));
+          tw.Write(Crc(datas[i])); tw.Write((ushort)0); tw.Write((ushort)0x7FFF);
+          tw.Write((uint)blob.Length); tw.Write((uint)datas[i].Length); tw.Write((ushort)0xFFFF);
+          blob.Write(datas[i],0,datas[i].Length);
+        }
+        tw.Write((byte)0);
+      }
+      tw.Write((byte)0);
+    }
+    tw.Write((byte)0); tw.Flush();
+    var o=new MemoryStream(); var w=new BinaryWriter(o);
+    w.Write(0x55AA1234u); w.Write(1u); w.Write((uint)tree.Length); w.Write(tree.ToArray()); w.Write(blob.ToArray()); w.Flush();
+    return o.ToArray();
+  }
+  static uint Crc(byte[] b){ uint c=0xFFFFFFFF; foreach(byte x in b){ c^=x; for(int k=0;k<8;k++) c=(c&1)!=0?(c>>1)^0xEDB88320:c>>1; } return ~c; }
 }
 '@
 
@@ -97,7 +131,7 @@ Write-IfChanged (Join-Path $OutDir 'gameinfo.txt') ([Text.Encoding]::UTF8.GetByt
 Write-IfChanged (Join-Path $OutDir 'cfg\mod_display_defaults.cfg') ([IO.File]::ReadAllBytes((Join-Path $display 'cfg\mod_display_defaults.cfg')))
 Write-IfChanged (Join-Path $OutDir 'cfg\mod_version.cfg') ($ascii.GetBytes("// generated`r`nalias mod_version `"echo $label`"`r`n"))
 Write-IfChanged (Join-Path $OutDir 'dxvk.conf') ([IO.File]::ReadAllBytes((Join-Path $display 'dxvk.conf')))
-function Exit-NoLabel($why) { Write-Warning "$why; no version label (gameinfo.txt, cfg and dxvk.conf are written)"; exit 2 }
+function Exit-NoLabel($why) { Remove-Item -Force -ErrorAction SilentlyContinue (Join-Path $OutDir 'pak01_dir.vpk'); Write-Warning "$why; no version label (gameinfo.txt, cfg and dxvk.conf are written)"; exit 2 }
 
 # Engine search order for vanilla (first hit wins), as in the shipped gameinfo.txt.
 $order = 'update','left4dead2_dlc3','left4dead2_dlc2','left4dead2_dlc1','left4dead2'
@@ -129,6 +163,14 @@ while ($i -lt $patched.Length) {
 }
 if ($depth -ne 0) { Exit-NoLabel "patched mainmenu.res unbalanced ($depth)" }
 
-Write-IfChanged (Join-Path $OutDir 'resource\ui\l4d360ui\mainmenu.res') ([Text.Encoding]::GetEncoding(28591).GetBytes($patched))
+# This engine branch reads VPK content before loose files, so the patched menu goes into our own
+# pak01_dir.vpk (mounted first, because our directory is the first search path).
+$menuBytes = [Text.Encoding]::GetEncoding(28591).GetBytes($patched)
+$vpkBytes = [L4dVpk]::Build([string[]]@($want), [byte[][]]@(,$menuBytes))
+Write-IfChanged (Join-Path $OutDir 'pak01_dir.vpk') $vpkBytes
+$check = [L4dVpk]::Read((Join-Path $OutDir 'pak01_dir.vpk'), $want)
+if (-not $check -or ($check -join ',') -ne ($menuBytes -join ',')) { Remove-Item -Force (Join-Path $OutDir 'pak01_dir.vpk'); Exit-NoLabel 'pak01_dir.vpk read-back failed' }
+$loose = Join-Path $OutDir 'resource\ui\l4d360ui\mainmenu.res'   # older builds wrote a loose file
+if (Test-Path $loose) { Remove-Item -Force $loose }
 Write-Host "overlay ok: $label -> $OutDir"
 exit 0

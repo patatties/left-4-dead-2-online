@@ -65,7 +65,7 @@ Check ($regtxt -match "Apps\\550") "overlay key -> config\registry.txt"
 $log = Get-Content -Raw "$root\logs\launcher.log"
 Check ($log -match ' -insecure ') 'command line has -insecure'
 Check ($log -match ' -vulkan') 'vulkan is the default renderer'
-Check ($log -match '-windowed -w 1280 -h 720 -nosound') 'test mode args'
+Check ($log -match '-windowed -nosound -w 1280 -h 720') 'test mode args'
 $exeDir = Split-Path $Launcher
 Check (((Get-ChildItem $exeDir | ForEach-Object Name) -join ",") -eq $exeDirBefore) "nothing written next to the launcher"
 
