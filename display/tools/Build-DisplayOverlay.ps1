@@ -15,7 +15,8 @@
 
   Safe to run on every start: it only rewrites generated files, and skips the rewrite when
   the output is already up to date. If the vanilla main menu cannot be read or patched, the
-  script exits with code 2 and writes no mainmenu.res (the game then simply has no version label).
+  script still writes gameinfo.txt, the cfg files and dxvk.conf, but no mainmenu.res, and exits
+  with code 2 (the game then simply has no version label).
 
 .PARAMETER Vanilla   Steam install dir of Left 4 Dead 2.
 .PARAMETER OutDir    Target game directory (created if needed).
@@ -85,6 +86,19 @@ public static class L4dVpk {
 }
 '@
 
+function Write-IfChanged($path, [byte[]]$data) {
+  New-Item -ItemType Directory -Force (Split-Path $path) | Out-Null
+  if ((Test-Path $path) -and ([IO.File]::ReadAllBytes($path) -join ',') -eq ($data -join ',')) { return }
+  [IO.File]::WriteAllBytes($path, $data)
+}
+$ascii = [Text.Encoding]::ASCII
+# Written first, so the game dir is complete even when the version label fails (exit 2).
+Write-IfChanged (Join-Path $OutDir 'gameinfo.txt') ([Text.Encoding]::UTF8.GetBytes((Get-Content (Join-Path $display 'gameinfo.template.txt') -Raw).Replace('@VANILLA@', $Vanilla)))
+Write-IfChanged (Join-Path $OutDir 'cfg\mod_display_defaults.cfg') ([IO.File]::ReadAllBytes((Join-Path $display 'cfg\mod_display_defaults.cfg')))
+Write-IfChanged (Join-Path $OutDir 'cfg\mod_version.cfg') ($ascii.GetBytes("// generated`r`nalias mod_version `"echo $label`"`r`n"))
+Write-IfChanged (Join-Path $OutDir 'dxvk.conf') ([IO.File]::ReadAllBytes((Join-Path $display 'dxvk.conf')))
+function Exit-NoLabel($why) { Write-Warning "$why; no version label (gameinfo.txt, cfg and dxvk.conf are written)"; exit 2 }
+
 # Engine search order for vanilla (first hit wins), as in the shipped gameinfo.txt.
 $order = 'update','left4dead2_dlc3','left4dead2_dlc2','left4dead2_dlc1','left4dead2'
 $want = 'resource/ui/l4d360ui/mainmenu.res'
@@ -95,11 +109,11 @@ foreach ($d in $order) {
   $vpk = Join-Path $Vanilla "$d\pak01_dir.vpk"
   if (Test-Path $vpk) { $bytes = [L4dVpk]::Read($vpk, $want); if ($bytes) { break } }
 }
-if (-not $bytes) { Write-Warning 'vanilla mainmenu.res not found; no version label'; exit 2 }
+if (-not $bytes) { Exit-NoLabel 'vanilla mainmenu.res not found' }
 
 $text = [Text.Encoding]::GetEncoding(28591).GetString($bytes)   # Latin-1: byte-transparent
 $close = $text.LastIndexOf('}')
-if ($close -lt 0 -or $text -notmatch '"MainMenu"') { Write-Warning 'unexpected mainmenu.res layout; no version label'; exit 2 }
+if ($close -lt 0 -or $text -notmatch '"MainMenu"') { Exit-NoLabel 'unexpected mainmenu.res layout' }
 $frag = (Get-Content (Join-Path $display 'ui\mainmenu.version-label.fragment.res') -Raw).Replace('@MOD_VERSION_TEXT@', $label)
 $patched = $text.Substring(0,$close) + "`r`n" + $frag.TrimEnd() + "`r`n" + $text.Substring($close)
 
@@ -113,18 +127,8 @@ while ($i -lt $patched.Length) {
   elseif ($c -eq '{') { $depth++ } elseif ($c -eq '}') { $depth-- }
   $i++
 }
-if ($depth -ne 0) { Write-Warning "patched mainmenu.res unbalanced ($depth); no version label"; exit 2 }
+if ($depth -ne 0) { Exit-NoLabel "patched mainmenu.res unbalanced ($depth)" }
 
-function Write-IfChanged($path, [byte[]]$data) {
-  New-Item -ItemType Directory -Force (Split-Path $path) | Out-Null
-  if ((Test-Path $path) -and ([IO.File]::ReadAllBytes($path) -join ',') -eq ($data -join ',')) { return }
-  [IO.File]::WriteAllBytes($path, $data)
-}
-$ascii = [Text.Encoding]::ASCII
 Write-IfChanged (Join-Path $OutDir 'resource\ui\l4d360ui\mainmenu.res') ([Text.Encoding]::GetEncoding(28591).GetBytes($patched))
-Write-IfChanged (Join-Path $OutDir 'gameinfo.txt') ([Text.Encoding]::UTF8.GetBytes((Get-Content (Join-Path $display 'gameinfo.template.txt') -Raw).Replace('@VANILLA@', $Vanilla)))
-Write-IfChanged (Join-Path $OutDir 'cfg\mod_display_defaults.cfg') ([IO.File]::ReadAllBytes((Join-Path $display 'cfg\mod_display_defaults.cfg')))
-Write-IfChanged (Join-Path $OutDir 'cfg\mod_version.cfg') ($ascii.GetBytes("// generated`r`nalias mod_version `"echo $label`"`r`n"))
-Write-IfChanged (Join-Path $OutDir 'dxvk.conf') ([IO.File]::ReadAllBytes((Join-Path $display 'dxvk.conf')))
 Write-Host "overlay ok: $label -> $OutDir"
 exit 0

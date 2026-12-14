@@ -296,7 +296,7 @@ static bool ResolveStateRoot() {
 }
 
 // ---------------------------------------------------------------- launcher config
-struct LauncherConfig { std::wstring renderer, window, updates, extraArgs; } cfg;
+struct LauncherConfig { std::wstring renderer, window, updates, extraArgs, fpsMax; } cfg;
 
 static void LoadLauncherConfig() {
     std::wstring ini = P.config + L"launcher.ini";
@@ -310,7 +310,9 @@ static void LoadLauncherConfig() {
             "window=game\r\n"
             "; updates: on or off (off = do not run the updater, e.g. while testing)\r\n"
             "updates=on\r\n"
-            "; extra game arguments, e.g. +fps_max 144\r\n"
+            "; fps_max: frame cap passed on every start (0 = uncapped; the game does not save it)\r\n"
+            "fps_max=0\r\n"
+            "; extra game arguments, e.g. -console\r\n"
             "extra_args=\r\n";
         WriteAll(ini, def, strlen(def));
     }
@@ -319,6 +321,11 @@ static void LoadLauncherConfig() {
     GetPrivateProfileStringW(L"launcher", L"window", L"game", buf, 1024, ini.c_str()); cfg.window = buf;
     GetPrivateProfileStringW(L"launcher", L"updates", L"on", buf, 1024, ini.c_str()); cfg.updates = buf;
     GetPrivateProfileStringW(L"launcher", L"extra_args", L"", buf, 1024, ini.c_str()); cfg.extraArgs = buf;
+    GetPrivateProfileStringW(L"launcher", L"fps_max", L"0", buf, 1024, ini.c_str()); cfg.fpsMax = buf;
+    if (cfg.fpsMax.empty() || cfg.fpsMax.find_first_not_of(L"0123456789") != std::wstring::npos) {
+        Log(L"fps_max '%s' is not a number, using 0", cfg.fpsMax.c_str());
+        cfg.fpsMax = L"0";
+    }
     if (!opt.renderer.empty()) cfg.renderer = opt.renderer;
     if (!opt.window.empty()) cfg.window = opt.window;
 }
@@ -582,7 +589,7 @@ static bool BuildGameDir() {
     } else {
         Log(L"display overlay: %s not found", script.c_str());
     }
-    // Fallback: the overlay script exits before writing gameinfo.txt when it cannot patch the menu.
+    // Fallback for when the overlay script cannot run at all (PowerShell missing or blocked).
     // Without gameinfo.txt the engine cannot use our -game dir, so write the minimum ourselves.
     std::wstring gi = P.gameDir + L"\\gameinfo.txt";
     if (!FileExists(gi)) {
@@ -601,6 +608,37 @@ static bool BuildGameDir() {
     return true;
 }
 
+// First start leaves vsync to -forcenovsync (mat_vsync is not a cvar in this build). Once the engine has
+// written config\cfg\video.txt, set setting.mat_vsync "0" in it ONE time; after that it is the player's.
+static void ApplyVsyncDefaultOnce() {
+    std::wstring video = P.config + L"cfg\\video.txt", marker = P.config + L"cfg\\.mod_vsync_default_done";
+    if (FileExists(marker) || !FileExists(video)) return;
+    std::string t;
+    if (!ReadAll(video, t)) return;
+    size_t k = t.find("\"setting.mat_vsync\"");
+    if (k != std::string::npos) {
+        size_t q1 = t.find('"', k + 19), q2 = q1 == std::string::npos ? q1 : t.find('"', q1 + 1);
+        if (q2 != std::string::npos && q2 > q1) t.replace(q1, q2 - q1 + 1, "\"0\"");
+    } else {
+        size_t close = t.rfind('}');
+        if (close == std::string::npos) return;
+        t.insert(close, "\t\"setting.mat_vsync\"\t\t\"0\"\r\n");
+    }
+    if (WriteAll(video, t.data(), t.size())) {
+        WriteAll(marker, "", 0);
+        Log(L"video.txt: setting.mat_vsync set to 0 (one time)");
+    }
+}
+
+static void SeedTestCloudChoice() {
+    std::wstring reg = P.config + L"registry.txt";
+    std::string t;
+    ReadAll(reg, t);
+    if (t.find("[Software\\Valve\\Steam\\Apps\\550]") != std::string::npos) return;
+    t += "[Software\\Valve\\Steam\\Apps\\550]\r\n\"Cloud\"=dword:00000000\r\n";
+    if (WriteAll(reg, t.data(), t.size())) Log(L"test: Steam Cloud choice preset to \"do not sync\" in config\\registry.txt");
+}
+
 // ---------------------------------------------------------------- command line
 static bool BuildCommandLine(std::wstring& cmdline) {
     std::vector<std::wstring> args;
@@ -615,8 +653,18 @@ static bool BuildCommandLine(std::wstring& cmdline) {
         args.push_back(L"-vulkan");
     }
     bool firstRun = !FileExists(P.config + L"cfg\\config.cfg") && !FileExists(P.gameDir + L"\\cfg\\config.cfg");
+    if (!firstRun && !opt.dryRun) ApplyVsyncDefaultOnce();
+    args.push_back(L"+fps_max"); args.push_back(cfg.fpsMax);   // not saved by the game: pass every start
     if (opt.test) {
         for (auto* a : { L"-windowed", L"-w", L"1280", L"-h", L"720", L"-nosound" }) args.push_back(a);
+        // Test only: answer the one-time "Welcome to the Steam Cloud" dialog in advance with "do not
+        // sync" (the engine reads HKCU\Software\Valve\Steam\Apps\550 "Cloud", which the redirect layer
+        // serves from config\registry.txt). Players see the dialog and choose themselves.
+        if (!opt.dryRun) SeedTestCloudChoice();
+        // Test only: the main menu runs bin\addoninstaller.exe /register (requireAdministrator) when no
+        // .vpk file association exists, and falls back to ShellExecute "runas" = a UAC prompt on the
+        // desktop that blocks the game. Players keep the vanilla behaviour (prompt once, or "do not ask").
+        args.push_back(L"+cl_ignore_vpk_assocation"); args.push_back(L"1");
     } else {
         if (firstRun) {
             DEVMODEW dm{}; dm.dmSize = sizeof(dm);
@@ -635,7 +683,10 @@ static bool BuildCommandLine(std::wstring& cmdline) {
             args.insert(args.end(), w.begin(), w.end());
         }
     }
-    if (firstRun) { args.push_back(L"+exec"); args.push_back(L"mod_display_defaults.cfg"); }
+    if (firstRun) {
+        args.push_back(L"-forcenovsync");
+        args.push_back(L"+exec"); args.push_back(L"mod_display_defaults.cfg");
+    }
     std::vector<std::wstring> user = opt.gameArgs;
     for (auto& e : l4d2mod::SplitCommandLine(cfg.extraArgs.c_str())) user.push_back(e);
     for (auto& a : user) {
@@ -689,7 +740,14 @@ static int StartGame(const std::wstring& cmdline) {
     SetEnvironmentVariableW(L"DXVK_LOG_PATH", (P.logs + L"dxvk").c_str());
 
     STARTUPINFOW si{ sizeof(si) };
-    if (opt.test) { si.dwFlags = STARTF_USESHOWWINDOW; si.wShowWindow = SW_SHOWMINNOACTIVE; }
+    if (opt.test) {
+        // No SW_SHOWNOACTIVATE: the engine ignores input while it is not the active app, so the
+        // test hook could not dismiss the -insecure warning. Peter allows the game to take focus
+        // briefly during tests; the hook still only posts messages to the game's own window.
+        SetEnvironmentVariableW(L"L4D2MOD_TEST", L"1");   // enables the test hook in the redirect DLL
+    } else {
+        SetEnvironmentVariableW(L"L4D2MOD_TEST", nullptr);
+    }
     PROCESS_INFORMATION pi{};
     std::vector<wchar_t> buf(cmdline.begin(), cmdline.end()); buf.push_back(0);
     std::wstring cwd = P.steamDir;   // like Steam does; tests use a fake Steam dir

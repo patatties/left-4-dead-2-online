@@ -57,6 +57,11 @@ Check ((TreeHash $steam) -eq $steamBefore) 'fake Steam dir byte-identical (nothi
 Check (Test-Path "$gamedir\gameinfo.txt") 'gameinfo.txt in -game dir'
 Check (Test-Path "$root\config\launcher.ini") 'launcher.ini created'
 Check (Test-Path "$root\logs\redirect.log") 'redirect.log written'
+$regtxt = if (Test-Path "$root\config\registry.txt") { Get-Content -Raw "$root\config\registry.txt" } else { "" }
+Check ($regtxt -match "l4d2mod_fakegame") "registry writes -> config\registry.txt"
+Check (-not (Test-Path "HKCU:\Software\Valve\Source\l4d2mod_fakegame")) "real registry untouched"
+Check ($null -eq (Get-ItemProperty "HKCU:\Software\Valve\Steam\Apps\550" -Name L4d2modTestCloud -ErrorAction SilentlyContinue)) "overlay key: real registry untouched"
+Check ($regtxt -match "Apps\\550") "overlay key -> config\registry.txt"
 $log = Get-Content -Raw "$root\logs\launcher.log"
 Check ($log -match ' -insecure ') 'command line has -insecure'
 Check ($log -match ' -vulkan') 'vulkan is the default renderer'

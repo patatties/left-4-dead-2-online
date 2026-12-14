@@ -24,6 +24,8 @@
 #include <vector>
 #include <cstdarg>
 #include <cstdio>
+#include <algorithm>
+#include <intrin.h>
 #include "l4d2mod_shared.h"
 
 namespace {
@@ -58,6 +60,7 @@ ORIG(MoveFileExA) ORIG(MoveFileExW)
 ORIG(CopyFileA) ORIG(CopyFileW)
 ORIG(GetProcAddress)
 ORIG(LoadLibraryA) ORIG(LoadLibraryW) ORIG(LoadLibraryExA) ORIG(LoadLibraryExW)
+ORIG(CreateProcessA) ORIG(CreateProcessW)
 #undef ORIG
 
 // ---------------------------------------------------------------- helpers
@@ -71,12 +74,23 @@ bool EndsWithI(const std::wstring& s, const wchar_t* suffix) {
         CompareStringOrdinal(s.c_str() + s.size() - n, (int)n, suffix, (int)n, TRUE) == CSTR_EQUAL;
 }
 
+bool g_trace = false;   // env L4D2MOD_TRACE=1: also log non-redirected writes and gameinfo/steam.inf reads
+bool g_test = false;    // env L4D2MOD_TEST=1 (launcher --test): test hook thread
+
+bool ContainsI(const std::wstring& s, const wchar_t* needle) {
+    size_t n = wcslen(needle);
+    for (size_t i = 0; i + n <= s.size(); ++i)
+        if (CompareStringOrdinal(s.c_str() + i, (int)n, needle, (int)n, TRUE) == CSTR_EQUAL) return true;
+    return false;
+}
+
 bool FullPath(const wchar_t* in, std::wstring& out) {
     if (!in || !*in) return false;
     if (in[0] == L'\\' && in[1] == L'\\' && in[2] == L'.' && in[3] == L'\\') return false;  // devices
     const wchar_t* p = in;
     if (wcsncmp(p, L"\\\\?\\", 4) == 0) {
         if (_wcsnicmp(p + 4, L"UNC\\", 4) == 0) return false;
+        if (!(iswalpha(p[4]) && p[5] == L':')) return false;   // \\?\hid#..., volumes, devices
         p += 4;
     }
     DWORD n = GetFullPathNameW(p, 0, nullptr, nullptr);
@@ -98,6 +112,19 @@ bool ToWide(LPCSTR s, std::wstring& w) {
     MultiByteToWideChar(cp, 0, s, -1, &w[0], n);
     w.resize(n - 1);
     return true;
+}
+
+std::string ToUtf8(const std::wstring& s) {
+    int n = WideCharToMultiByte(CP_UTF8, 0, s.data(), (int)s.size(), nullptr, 0, nullptr, nullptr);
+    std::string u(n, '\0');
+    WideCharToMultiByte(CP_UTF8, 0, s.data(), (int)s.size(), &u[0], n, nullptr, nullptr);
+    return u;
+}
+std::wstring FromUtf8(const std::string& s) {
+    int n = MultiByteToWideChar(CP_UTF8, 0, s.data(), (int)s.size(), nullptr, 0);
+    std::wstring w(n, L'\0');
+    MultiByteToWideChar(CP_UTF8, 0, s.data(), (int)s.size(), &w[0], n);
+    return w;
 }
 
 bool Exists(const std::wstring& p, DWORD* attr = nullptr) {
@@ -249,6 +276,9 @@ bool Resolve(const wchar_t* path, Op op, std::wstring& out, bool& deny, const wc
     if (r) {
         if (op != OpRead && op != OpFind) EnsureParent(out);
         Log(L"%s %s -> %s", fn, full.c_str(), out.c_str());
+    } else if (g_trace && !full.empty() && !deny &&
+               (op != OpRead && op != OpFind || ContainsI(full, L"gameinfo") || ContainsI(full, L"steam.inf"))) {
+        Log(L"trace %s op=%d %s", fn, (int)op, full.c_str());
     } else if (deny) {
         Log(L"%s DENIED (Steam folder is read-only) %s", fn, full.c_str());
     }
@@ -460,6 +490,61 @@ BOOL WINAPI H_CopyFileA(LPCSTR a, LPCSTR b, BOOL fail) {
 
 void PatchAllModules();
 
+// A re-spawned left4dead2.exe (engine restart) gets the same layer; if that fails it is stopped.
+bool IsGameExe(const wchar_t* app, const wchar_t* cmd) {
+    std::wstring s = app ? app : L"";
+    if (s.empty() && cmd) { auto a = l4d2mod::SplitCommandLine(cmd); if (!a.empty()) s = a[0]; }
+    return EndsWithI(s, L"left4dead2.exe") || EndsWithI(s, L"left4dead2");
+}
+bool InjectSelf(HANDLE proc) {
+    wchar_t dll[MAX_PATH * 2];
+    DWORD n = GetModuleFileNameW(g_self, dll, MAX_PATH * 2);
+    if (!n) return false;
+    size_t bytes = (n + 1) * sizeof(wchar_t);
+    void* mem = VirtualAllocEx(proc, nullptr, bytes, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+    if (!mem) return false;
+    bool ok = false;
+    if (WriteProcessMemory(proc, mem, dll, bytes, nullptr)) {
+        HANDLE t = CreateRemoteThread(proc, nullptr, 0, (LPTHREAD_START_ROUTINE)o_LoadLibraryW, mem, 0, nullptr);
+        if (t) {
+            DWORD code = 0;
+            if (WaitForSingleObject(t, 30000) == WAIT_OBJECT_0 && GetExitCodeThread(t, &code)) ok = code != 0;
+            CloseHandle(t);
+        }
+    }
+    VirtualFreeEx(proc, mem, 0, MEM_RELEASE);
+    return ok;
+}
+template <class F>
+BOOL SpawnWithLayer(bool game, DWORD flags, LPPROCESS_INFORMATION pi, F create) {
+    if (!game) return create(flags);
+    if (!create(flags | CREATE_SUSPENDED)) return FALSE;
+    if (!InjectSelf(pi->hProcess)) {
+        Log(L"CreateProcess: layer injection into child pid %lu FAILED, child stopped", pi->dwProcessId);
+        TerminateProcess(pi->hProcess, 1);
+        CloseHandle(pi->hThread); CloseHandle(pi->hProcess);
+        SetLastError(ERROR_ACCESS_DENIED);
+        return FALSE;
+    }
+    Log(L"CreateProcess: layer injected into child pid %lu", pi->dwProcessId);
+    if (!(flags & CREATE_SUSPENDED)) ResumeThread(pi->hThread);
+    return TRUE;
+}
+BOOL WINAPI H_CreateProcessW(LPCWSTR app, LPWSTR cmd, LPSECURITY_ATTRIBUTES pa, LPSECURITY_ATTRIBUTES ta, BOOL inh,
+                             DWORD flags, LPVOID env, LPCWSTR cwd, LPSTARTUPINFOW si, LPPROCESS_INFORMATION pi) {
+    Log(L"CreateProcessW app=%s cmd=%s", app ? app : L"-", cmd ? cmd : L"-");
+    return SpawnWithLayer(IsGameExe(app, cmd), flags, pi, [&](DWORD f) { return o_CreateProcessW(app, cmd, pa, ta, inh, f, env, cwd, si, pi); });
+}
+BOOL WINAPI H_CreateProcessA(LPCSTR app, LPSTR cmd, LPSECURITY_ATTRIBUTES pa, LPSECURITY_ATTRIBUTES ta, BOOL inh,
+                             DWORD flags, LPVOID env, LPCSTR cwd, LPSTARTUPINFOA si, LPPROCESS_INFORMATION pi) {
+    std::wstring wa, wc;
+    if (app) ToWide(app, wa);
+    if (cmd) ToWide(cmd, wc);
+    Log(L"CreateProcessA app=%s cmd=%s", app ? wa.c_str() : L"-", cmd ? wc.c_str() : L"-");
+    return SpawnWithLayer(IsGameExe(app ? wa.c_str() : nullptr, cmd ? wc.c_str() : nullptr), flags, pi,
+                          [&](DWORD f) { return o_CreateProcessA(app, cmd, pa, ta, inh, f, env, cwd, si, pi); });
+}
+
 HMODULE WINAPI H_LoadLibraryA(LPCSTR n) { HMODULE h = o_LoadLibraryA(n); if (h) PatchAllModules(); return h; }
 HMODULE WINAPI H_LoadLibraryW(LPCWSTR n) { HMODULE h = o_LoadLibraryW(n); if (h) PatchAllModules(); return h; }
 HMODULE WINAPI H_LoadLibraryExA(LPCSTR n, HANDLE f, DWORD fl) { HMODULE h = o_LoadLibraryExA(n, f, fl); if (h) PatchAllModules(); return h; }
@@ -467,8 +552,13 @@ HMODULE WINAPI H_LoadLibraryExW(LPCWSTR n, HANDLE f, DWORD fl) { HMODULE h = o_L
 FARPROC WINAPI H_GetProcAddress(HMODULE m, LPCSTR name);
 
 // ---------------------------------------------------------------- hook table
-struct Hook { const char* name; void* hook; void** orig; void* real[2]; };
-#define H(fn) { #fn, (void*)&H_##fn, (void**)&o_##fn, { nullptr, nullptr } }
+bool IsKernelImport(const char* dll);
+#define ORIG_FN(fn) decltype(&::fn) o_##fn = nullptr;
+#include "regvirt.inl"
+
+struct Hook { const char* name; void* hook; void** orig; void* real[2]; const wchar_t* dll; };
+#define H(fn) { #fn, (void*)&H_##fn, (void**)&o_##fn, { nullptr, nullptr }, L"kernel32.dll" }
+#define HA(fn) { #fn, (void*)&H_##fn, (void**)&o_##fn, { nullptr, nullptr }, L"advapi32.dll" }
 Hook g_hooks[] = {
     H(CreateFileA), H(CreateFileW), H(CreateDirectoryA), H(CreateDirectoryW),
     H(GetFileAttributesA), H(GetFileAttributesW), H(GetFileAttributesExA), H(GetFileAttributesExW),
@@ -477,8 +567,17 @@ Hook g_hooks[] = {
     H(DeleteFileA), H(DeleteFileW), H(RemoveDirectoryA), H(RemoveDirectoryW),
     H(MoveFileA), H(MoveFileW), H(MoveFileExA), H(MoveFileExW), H(CopyFileA), H(CopyFileW),
     H(GetProcAddress), H(LoadLibraryA), H(LoadLibraryW), H(LoadLibraryExA), H(LoadLibraryExW),
+    H(CreateProcessA), H(CreateProcessW),
+    HA(RegOpenKeyExA), HA(RegOpenKeyExW), HA(RegCreateKeyExA), HA(RegCreateKeyExW),
+    HA(RegOpenKeyA), HA(RegOpenKeyW), HA(RegCreateKeyA), HA(RegCreateKeyW),
+    HA(RegQueryValueExA), HA(RegQueryValueExW), HA(RegSetValueExA), HA(RegSetValueExW),
+    HA(RegDeleteValueA), HA(RegDeleteValueW), HA(RegDeleteKeyA), HA(RegDeleteKeyW), HA(RegCloseKey),
+    HA(RegEnumValueA), HA(RegEnumValueW), HA(RegEnumKeyExA), HA(RegEnumKeyExW),
+    HA(RegQueryInfoKeyA), HA(RegQueryInfoKeyW), HA(RegFlushKey),
 };
 #undef H
+#undef HA
+HMODULE g_adv = nullptr;
 
 Hook* FindHookByName(const char* name) {
     for (auto& h : g_hooks) if (strcmp(h.name, name) == 0) return &h;
@@ -492,7 +591,7 @@ Hook* FindHookByAddr(void* p) {
 
 FARPROC WINAPI H_GetProcAddress(HMODULE m, LPCSTR name) {
     FARPROC p = o_GetProcAddress(m, name);
-    if (p && g_active && !IS_INTRESOURCE(name) && (m == g_k32 || m == g_kb)) {
+    if (p && g_active && !IS_INTRESOURCE(name) && (m == g_k32 || m == g_kb || (m && m == g_adv))) {
         if (Hook* h = FindHookByName(name)) return (FARPROC)h->hook;
     }
     return p;
@@ -500,11 +599,27 @@ FARPROC WINAPI H_GetProcAddress(HMODULE m, LPCSTR name) {
 
 bool IsKernelImport(const char* dll) {
     return _stricmp(dll, "kernel32.dll") == 0 || _stricmp(dll, "kernelbase.dll") == 0 ||
+           _stricmp(dll, "advapi32.dll") == 0 ||
            _strnicmp(dll, "api-ms-win-core-", 16) == 0;
 }
 
+// Diagnostics only: env L4D2MOD_DIAG_SKIP=a;b skips modules whose path contains a or b.
+bool DiagSkip(HMODULE mod) {
+    static std::wstring skip = [] { wchar_t b[512] = L""; GetEnvironmentVariableW(L"L4D2MOD_DIAG_SKIP", b, 512); return std::wstring(b); }();
+    if (skip.empty()) return false;
+    wchar_t p[MAX_PATH * 2] = L"";
+    GetModuleFileNameW(mod, p, MAX_PATH * 2);
+    for (size_t s = 0; s <= skip.size();) {
+        size_t e = skip.find(L';', s); if (e == std::wstring::npos) e = skip.size();
+        if (e > s && ContainsI(p, skip.substr(s, e - s).c_str())) return true;
+        s = e + 1;
+    }
+    return false;
+}
+
 int PatchModule(HMODULE mod) {
-    if (!mod || mod == g_self || mod == g_k32 || mod == g_kb || mod == GetModuleHandleW(L"ntdll.dll")) return 0;
+    if (!mod || mod == g_self || mod == g_k32 || mod == g_kb || (g_adv && mod == g_adv) || mod == GetModuleHandleW(L"ntdll.dll")) return 0;
+    if (DiagSkip(mod)) return 0;
     int patched = 0;
     __try {
         BYTE* base = (BYTE*)mod;
@@ -539,6 +654,7 @@ int PatchModule(HMODULE mod) {
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         return patched;
     }
+    __try { PatchLauncherDll(mod); } __except (EXCEPTION_EXECUTE_HANDLER) {}
     return patched;
 }
 
@@ -566,6 +682,11 @@ typedef struct { ULONG Flags; const void* FullDllName; const void* BaseDllName; 
 typedef VOID(CALLBACK* LDR_NOTIF_FN)(ULONG, const LDR_NOTIF_DATA*, PVOID);
 typedef LONG(NTAPI* LdrRegisterDllNotification_t)(ULONG, LDR_NOTIF_FN, PVOID, PVOID*);
 VOID CALLBACK OnDllNotification(ULONG reason, const LDR_NOTIF_DATA* data, PVOID) {
+    if (reason == 1 /*LOADED*/ && data && g_trace && data->FullDllName) {
+        struct US { USHORT len, max; PWSTR buf; };
+        auto s = (const US*)data->FullDllName;
+        Log(L"trace dll loaded %.*s", (int)(s->len / 2), s->buf);
+    }
     if (reason == 1 /*LOADED*/ && data && g_active) PatchModule((HMODULE)data->DllBase);
 }
 
@@ -596,18 +717,170 @@ bool LoadConfig() {
     return true;
 }
 
+const char* g_resolveFail = nullptr;
 bool ResolveOriginals() {
     g_k32 = GetModuleHandleW(L"kernel32.dll");
     g_kb = GetModuleHandleW(L"kernelbase.dll");
     if (!g_k32) return false;
+    // advapi32 is not imported by this DLL and the game loads it later; load it now (KnownDLL)
+    // so the registry hooks have their originals. It is never unloaded.
+    g_adv = LoadLibraryW(L"advapi32.dll");
+    o_GetModuleFileNameA = (decltype(o_GetModuleFileNameA))GetProcAddress(g_k32, "GetModuleFileNameA");
     for (auto& h : g_hooks) {
-        void* p = (void*)GetProcAddress(g_k32, h.name);
-        if (!p) return false;
+        HMODULE src = GetModuleHandleW(h.dll);
+        if (!src) { g_resolveFail = h.name; return false; }
+        void* p = (void*)GetProcAddress(src, h.name);
+        if (!p) { g_resolveFail = h.name; return false; }
         *h.orig = p;
         h.real[0] = p;
         h.real[1] = g_kb ? (void*)GetProcAddress(g_kb, h.name) : nullptr;
     }
     return true;
+}
+
+// ---------------------------------------------------------------- test hook (launcher --test only)
+// Never active without L4D2MOD_TEST=1, which only the launcher's --test sets. It posts window
+// messages to the game's OWN main window (no SendInput, nothing goes to the desktop):
+//   * auto: confirms the "-insecure" warning (VGUI dialog) by posting Enter once the
+//     window has been up for L4D2MOD_TEST_OK_DELAY ms (default 25000), repeated a few times
+//     until L4D2MOD_TEST_OK_UNTIL ms (default 0 = only once);
+//   * control file <cache>\testhook.txt, one command per line, read as it grows:
+//       key <VK hex|RETURN|ESCAPE|SPACE|TAB|UP|DOWN>   post WM_KEYDOWN/WM_KEYUP
+//       click <x> <y>                                  post mouse move + left click (client coords)
+//       close                                          post WM_CLOSE
+struct FindWnd { DWORD pid; HWND best; LONG area; };
+BOOL CALLBACK EnumMainWnd(HWND h, LPARAM lp) {
+    auto* f = (FindWnd*)lp;
+    DWORD pid = 0; GetWindowThreadProcessId(h, &pid);
+    if (pid != f->pid || !IsWindowVisible(h) || GetWindow(h, GW_OWNER)) return TRUE;
+    RECT r; GetClientRect(h, &r);
+    LONG a = (r.right - r.left) * (r.bottom - r.top);
+    if (a > f->area) { f->area = a; f->best = h; }
+    return TRUE;
+}
+HWND MainWindow() { FindWnd f{ GetCurrentProcessId(), nullptr, 0 }; EnumWindows(EnumMainWnd, (LPARAM)&f); return f.best; }
+
+UINT VkFromName(const std::wstring& s) {
+    using l4d2mod::EqualsI;
+    if (EqualsI(s, L"RETURN") || EqualsI(s, L"ENTER")) return VK_RETURN;
+    if (EqualsI(s, L"ESCAPE") || EqualsI(s, L"ESC")) return VK_ESCAPE;
+    if (EqualsI(s, L"SPACE")) return VK_SPACE;
+    if (EqualsI(s, L"TAB")) return VK_TAB;
+    if (EqualsI(s, L"UP")) return VK_UP;
+    if (EqualsI(s, L"DOWN")) return VK_DOWN;
+    return (UINT)wcstoul(s.c_str(), nullptr, 16);
+}
+void PostKey(HWND w, UINT vk) {
+    UINT sc = MapVirtualKeyW(vk, MAPVK_VK_TO_VSC);
+    PostMessageW(w, WM_KEYDOWN, vk, 1 | (sc << 16));
+    Sleep(60);
+    PostMessageW(w, WM_KEYUP, vk, 1 | (sc << 16) | (1u << 30) | (1u << 31));
+}
+DWORD EnvMs(const wchar_t* name, DWORD def) {
+    wchar_t b[32]; DWORD n = GetEnvironmentVariableW(name, b, 32);
+    return (n && n < 32) ? wcstoul(b, nullptr, 10) : def;
+}
+// SEH helpers (no C++ objects allowed in functions with __try).
+DWORD CaptureThreadStack(HANDLE t, DWORD* eip, DWORD* vals, DWORD max) {
+    DWORD n = 0;
+    if (SuspendThread(t) == (DWORD)-1) return 0;
+    CONTEXT c{}; c.ContextFlags = CONTEXT_CONTROL;
+    if (GetThreadContext(t, &c)) {
+        *eip = c.Eip;
+        const DWORD* sp = (const DWORD*)(ULONG_PTR)c.Esp;
+        __try { for (; n < max; ++n) vals[n] = sp[n]; } __except (EXCEPTION_EXECUTE_HANDLER) {}
+    }
+    ResumeThread(t);
+    return n;
+}
+bool LooksLikeReturn(DWORD a) {
+    const BYTE* p = (const BYTE*)(ULONG_PTR)a;
+    __try { return p[-5] == 0xE8 || (p[-6] == 0xFF && p[-5] == 0x15) || (p[-2] == 0xFF && (p[-1] & 0xF8) == 0xD0) || (p[-3] == 0xFF && (p[-2] & 0x38) == 0x10); }
+    __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
+}
+
+// Test only ("stack" in testhook.txt): where is the game's UI thread? Suspends it for a moment,
+// records EIP and the return-address-like values on its stack (module+offset), resumes, logs.
+// Nothing that can take a lock is called while the thread is suspended.
+void LogUiThreadStack(HWND w) {
+    struct Mod { BYTE* base; DWORD size; wchar_t name[64]; };
+    std::vector<Mod> mods;
+    HMODULE hm[1024]; DWORD needed = 0;
+    if (K32EnumProcessModules(GetCurrentProcess(), hm, sizeof(hm), &needed)) {
+        for (DWORD i = 0; i < needed / sizeof(HMODULE) && i < 1024; ++i) {
+            MODULEINFO mi{}; Mod m{};
+            if (!K32GetModuleInformation(GetCurrentProcess(), hm[i], &mi, sizeof(mi))) continue;
+            m.base = (BYTE*)mi.lpBaseOfDll; m.size = mi.SizeOfImage;
+            K32GetModuleBaseNameW(GetCurrentProcess(), hm[i], m.name, 64);
+            mods.push_back(m);
+        }
+    }
+    DWORD tid = GetWindowThreadProcessId(w, nullptr);
+    HANDLE t = OpenThread(THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT, FALSE, tid);
+    if (!t) { Log(L"testhook: stack: OpenThread failed"); return; }
+    static DWORD vals[4096];
+    DWORD eip = 0, n = CaptureThreadStack(t, &eip, vals, 4096);
+    CloseHandle(t);
+    auto where = [&](DWORD a, wchar_t* out, size_t cap) -> bool {
+        for (auto& m : mods) if ((BYTE*)(ULONG_PTR)a >= m.base && (BYTE*)(ULONG_PTR)a < m.base + m.size) {
+            swprintf_s(out, cap, L"%s+%lx", m.name, (DWORD)((BYTE*)(ULONG_PTR)a - m.base)); return true;
+        }
+        return false;
+    };
+    wchar_t buf[128];
+    Log(L"testhook: stack of UI thread %lu: eip %s", tid, where(eip, buf, 128) ? buf : L"?");
+    int shown = 0;
+    for (DWORD i = 0; i < n && shown < 48; ++i) {
+        // a return address points just after a call (E8 rel32 or FF /2)
+        if (!where(vals[i], buf, 128) || !LooksLikeReturn(vals[i])) continue;
+        Log(L"testhook:   [esp+%lx] %s", i * 4, buf);
+        ++shown;
+    }
+}
+
+DWORD WINAPI TestHookThread(LPVOID) {
+    DWORD okDelay = EnvMs(L"L4D2MOD_TEST_OK_DELAY", 25000), okUntil = EnvMs(L"L4D2MOD_TEST_OK_UNTIL", 0);
+    std::wstring ctl = g.cache + L"testhook.txt";
+    size_t consumed = 0;
+    DWORD seenAt = 0, lastOk = 0;
+    for (;;) {
+        Sleep(250);
+        HWND w = MainWindow();
+        if (!w) continue;
+        DWORD now = GetTickCount();
+        if (!seenAt) { seenAt = now; Log(L"testhook: main window %p", (void*)w); }
+        DWORD up = now - seenAt;
+        bool due = lastOk == 0 ? up >= okDelay : (okUntil && up <= okUntil && now - lastOk >= 5000);
+        if (due) { PostKey(w, VK_RETURN); lastOk = now; Log(L"testhook: auto Enter for the -insecure warning (window up %lu ms)", up); }
+        HANDLE h = o_CreateFileW(ctl.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, 0, nullptr);
+        if (h == INVALID_HANDLE_VALUE) continue;
+        char buf[4096]; DWORD got = 0;
+        ReadFile(h, buf, sizeof(buf) - 1, &got, nullptr);
+        CloseHandle(h);
+        buf[got] = 0;
+        if (got < consumed) consumed = 0;   // file was rewritten
+        std::string text(buf + consumed, got - consumed);
+        size_t nl;
+        while ((nl = text.find('\n')) != std::string::npos) {
+            std::string line = text.substr(0, nl);
+            text.erase(0, nl + 1);
+            consumed += nl + 1;
+            while (!line.empty() && (line.back() == '\r' || line.back() == ' ')) line.pop_back();
+            std::wstring wl(line.begin(), line.end());
+            auto a = l4d2mod::SplitCommandLine(wl.c_str());
+            if (a.empty()) continue;
+            if (l4d2mod::EqualsI(a[0], L"key") && a.size() > 1) PostKey(w, VkFromName(a[1]));
+            else if (l4d2mod::EqualsI(a[0], L"click") && a.size() > 2) {
+                LPARAM p = MAKELPARAM(_wtoi(a[1].c_str()), _wtoi(a[2].c_str()));
+                PostMessageW(w, WM_MOUSEMOVE, 0, p); Sleep(50);
+                PostMessageW(w, WM_LBUTTONDOWN, MK_LBUTTON, p); Sleep(80);
+                PostMessageW(w, WM_LBUTTONUP, 0, p);
+            } else if (l4d2mod::EqualsI(a[0], L"close")) PostMessageW(w, WM_CLOSE, 0, 0);
+            else if (l4d2mod::EqualsI(a[0], L"stack")) LogUiThreadStack(w);
+            else { Log(L"testhook: unknown command %s", wl.c_str()); continue; }
+            Log(L"testhook: %s", wl.c_str());
+        }
+    }
 }
 
 } // namespace
@@ -621,22 +894,42 @@ BOOL APIENTRY DllMain(HMODULE h, DWORD reason, LPVOID) {
     // VAC guard: never hook anything unless the game runs with -insecure.
     if (!l4d2mod::IsInsecureCommandLine(GetCommandLineW())) return FALSE;
     if (!LoadConfig()) return FALSE;
-    if (!ResolveOriginals()) return FALSE;
     InitializeCriticalSection(&g_logLock);
     InitializeCriticalSection(&g_patchLock);
-
-    EnsureDirs(g.logs.substr(0, g.logs.size() - 1));
-    std::wstring logPath = g.logs + L"redirect.log";
-    g_log = o_CreateFileW(logPath.c_str(), FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
+    std::wstring logPath = g.logs + L"redirect.log";   // logs\ is created by the launcher
+    g_log = CreateFileW(logPath.c_str(), FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
                           OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (!ResolveOriginals()) {
+        std::wstring n; if (g_resolveFail) ToWide(g_resolveFail, n);
+        Log(L"--- l4d2mod_redirect NOT loaded: cannot resolve %s", n.c_str());
+        CloseHandle(g_log); g_log = INVALID_HANDLE_VALUE;
+        return FALSE;
+    }
     Log(L"--- l4d2mod_redirect active (pid %lu)", GetCurrentProcessId());
     Log(L"root=%s gamedir=%s steamdir=%s", g.root.c_str(), g.gamedir.c_str(), g.steamdir.c_str());
 
+    InitializeCriticalSection(&g_regLock);
+    g_regFile = g.config + L"registry.txt";
+    {
+        wchar_t app[16] = L"550";
+        GetEnvironmentVariableW(L"SteamAppId", app, 16);
+        g_overlayKey = std::wstring(L"Software\\Valve\\Steam\\Apps\\") + app;
+    }
+    EnsureDirs(g.config.substr(0, g.config.size() - 1));
+    LoadRegistry();
+    g_regReady = true;
+    g_trace = EnvMs(L"L4D2MOD_TRACE", 0) != 0;
+    g_test = EnvMs(L"L4D2MOD_TEST", 0) != 0;
+    Log(L"cmdline: %s", GetCommandLineW());
     g_active = true;
     PatchAllModules();
     if (auto reg = (LdrRegisterDllNotification_t)GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "LdrRegisterDllNotification")) {
         PVOID cookie = nullptr;
         reg(0, OnDllNotification, nullptr, &cookie);
+    }
+    if (g_test) {
+        Log(L"testhook: enabled (launcher --test)");
+        if (HANDLE t = CreateThread(nullptr, 0, TestHookThread, nullptr, 0, nullptr)) CloseHandle(t);
     }
     return TRUE;
 }

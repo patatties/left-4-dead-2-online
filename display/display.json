@@ -1,16 +1,18 @@
 {
-  "schema": 1,
+  "schema": 2,
   "purpose": "Display/resolution/framerate layer for Left 4 Dead 2 Online. Read by the launcher.",
   "build_script": "tools/Build-DisplayOverlay.ps1",
-  "game_dir": "%DOCUMENTS%\\My Games\\Left 4 Dead 2\\gamedir",
-  "launch_args_always": ["-insecure", "-game", "<game_dir>", "-novid"],
-  "launch_args_first_run": ["-w", "<native_width>", "-h", "<native_height>", "-freq", "<native_hz>", "+exec", "mod_display_defaults.cfg"],
+  "game_dir": "%DOCUMENTS%\\My Games\\Left 4 Dead 2\\cache\\game\\left4dead2",
+  "first_run_check": "%DOCUMENTS%\\My Games\\Left 4 Dead 2\\config\\cfg\\config.cfg",
+  "launch_args_always": ["-insecure", "-game", "<game_dir>", "-novid", "+fps_max", "<launcher.ini fps_max, default 0>"],
+  "launch_args_first_run": ["-w", "<native_width>", "-h", "<native_height>", "-freq", "<native_hz>", "-forcenovsync", "+exec", "mod_display_defaults.cfg"],
+  "after_first_run": { "video.txt": { "setting.mat_vsync": "0" } },
   "launch_args_optional": { "borderless": ["-windowed", "-noborder"], "windowed": ["-windowed"], "fullscreen": ["-fullscreen"], "vulkan": ["-vulkan"] },
   "env": {
     "__COMPAT_LAYER": "HighDpiAware",
     "DXVK_CONFIG_FILE": "<game_dir>\\dxvk.conf",
-    "DXVK_STATE_CACHE_PATH": "<cache_dir>",
-    "DXVK_LOG_PATH": "<logs_dir>"
+    "DXVK_STATE_CACHE_PATH": "%DOCUMENTS%\\My Games\\Left 4 Dead 2\\cache\\dxvk",
+    "DXVK_LOG_PATH": "%DOCUMENTS%\\My Games\\Left 4 Dead 2\\logs\\dxvk"
   },
-  "status": "untested in-game: all entries marked [V] in README.md need a runtime check"
+  "notes": "-game only works with the launcher's redirect layer: launcher.dll replaces -game with the exe name otherwise (see work\\notes\\fase2-opslag.md)."
 }

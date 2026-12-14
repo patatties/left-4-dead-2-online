@@ -80,6 +80,29 @@ int main(int argc, char** argv) {
     if (fh != INVALID_HANDLE_VALUE) { do { if (_stricmp(fd.cFileName, "config.cfg") == 0) ++found; } while (FindNextFileA(fh, &fd)); FindClose(fh); }
     Check(found == 1, "FindFirstFile cfg/*.cfg finds config.cfg");
 
+    // 12. registry: HKCU\Software\Valve\Source is virtual (config\registry.txt), the rest is real
+    HKEY k = nullptr; DWORD disp = 0;
+    LONG rc = RegCreateKeyExA(HKEY_CURRENT_USER, "Software\\Valve\\Source\\l4d2mod_fakegame\\Settings", 0, nullptr, 0, KEY_ALL_ACCESS, nullptr, &k, &disp);
+    Check(rc == ERROR_SUCCESS, "RegCreateKeyEx virtual key");
+    DWORD val = 1234;
+    Check(k && RegSetValueExA(k, "ScreenWidth", 0, REG_DWORD, (BYTE*)&val, 4) == ERROR_SUCCESS, "RegSetValueEx DWORD");
+    Check(k && RegSetValueExA(k, "Name", 0, REG_SZ, (const BYTE*)"Coach", 6) == ERROR_SUCCESS, "RegSetValueEx SZ");
+    if (k) RegCloseKey(k);
+    HKEY k2 = nullptr; DWORD got = 0, cb = 4, type = 0; char name[32] = {}; DWORD ncb = sizeof(name);
+    Check(RegOpenKeyExA(HKEY_CURRENT_USER, "Software\\Valve\\Source\\l4d2mod_fakegame\\Settings", 0, KEY_READ, &k2) == ERROR_SUCCESS, "RegOpenKeyEx virtual key");
+    Check(k2 && RegQueryValueExA(k2, "ScreenWidth", nullptr, &type, (BYTE*)&got, &cb) == ERROR_SUCCESS && got == 1234 && type == REG_DWORD, "RegQueryValueEx DWORD");
+    Check(k2 && RegQueryValueExA(k2, "Name", nullptr, &type, (BYTE*)name, &ncb) == ERROR_SUCCESS && strcmp(name, "Coach") == 0, "RegQueryValueEx SZ");
+    if (k2) RegCloseKey(k2);
+    HKEY k3 = nullptr;
+    Check(RegOpenKeyExA(HKEY_CURRENT_USER, "Software\\Microsoft\\Windows\\CurrentVersion", 0, KEY_READ, &k3) == ERROR_SUCCESS, "non-virtual key passes through");
+    if (k3) RegCloseKey(k3);
+    // 13. overlay key HKCU\Software\Valve\Steam\Apps\<appid>: writes virtual, real key untouched
+    HKEY k4 = nullptr; DWORD cloud = 0, ccb = 4;
+    Check(RegCreateKeyExW(HKEY_CURRENT_USER, L"Software\\Valve\\Steam\\Apps\\550", 0, nullptr, 0, KEY_ALL_ACCESS, nullptr, &k4, nullptr) == ERROR_SUCCESS, "overlay key opens");
+    Check(k4 && RegSetValueExW(k4, L"L4d2modTestCloud", 0, REG_DWORD, (BYTE*)&cloud, 4) == ERROR_SUCCESS, "overlay value set");
+    Check(k4 && RegQueryValueExW(k4, L"L4d2modTestCloud", nullptr, nullptr, (BYTE*)&cloud, &ccb) == ERROR_SUCCESS, "overlay value reads back");
+    if (k4) RegCloseKey(k4);
+
     fprintf(g_out, "DONE failures=%d\n", g_fail);
     fclose(g_out);
     return g_fail;
