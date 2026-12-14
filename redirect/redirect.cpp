@@ -917,7 +917,10 @@ BOOL APIENTRY DllMain(HMODULE h, DWORD reason, LPVOID) {
     }
     EnsureDirs(g.config.substr(0, g.config.size() - 1));
     LoadRegistry();
-    g_regReady = true;
+    // Diagnostics only: L4D2MOD_NO_REGVIRT=1 leaves the registry alone (the game then writes the real
+    // HKCU\Software\Valve\Source, like vanilla). Used to isolate the DX9 start problem.
+    g_regReady = GetEnvironmentVariableW(L"L4D2MOD_NO_REGVIRT", nullptr, 0) == 0;
+    if (!g_regReady) Log(L"registry virtualisation OFF (L4D2MOD_NO_REGVIRT)");
     g_trace = EnvMs(L"L4D2MOD_TRACE", 0) != 0;
     g_test = EnvMs(L"L4D2MOD_TEST", 0) != 0;
     Log(L"cmdline: %s", GetCommandLineW());

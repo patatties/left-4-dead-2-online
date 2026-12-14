@@ -8,3 +8,16 @@ Status: early development, no playable release yet.
 
 - Hooks and proxies only load when the game runs with `-insecure` (no VAC servers), which the launcher enforces.
 - Settings, logs and cache are stored in `Documents\My Games\Left 4 Dead 2\`.
+
+## Launcher settings
+
+`Documents\My Games\Left 4 Dead 2\config\launcher.ini` is created on the first start. Edit it while the game is closed.
+
+| Key | Default | Meaning |
+|---|---|---|
+| `renderer` | `vulkan` | `vulkan` (DXVK, `-vulkan`) or `dx9` (fallback) |
+| `window` | `game` | `borderless`, `windowed`, `fullscreen`, or `game` (keep the in-game choice) |
+| `updates` | `on` | `off` skips the update check (e.g. while testing) |
+| `fps_max` | `0` | frame cap passed on every start (`+fps_max`); 0 = uncapped |
+| `vpk_association` | `0` | `0`: the game never asks to register `.vpk` addon files (`+cl_ignore_vpk_assocation 1`). `1`: vanilla behaviour, the main menu runs `bin\addoninstaller.exe /register` as administrator, which shows a Windows UAC prompt. |
+| `extra_args` | empty | extra game arguments; `-secure` and `-game` are refused |

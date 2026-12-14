@@ -20,6 +20,7 @@ Own files only. No Valve files are stored here. Nothing is ever written into the
 2. Start `left4dead2.exe` directly (Steam must be running) with `-insecure -game "<OutDir>" -novid +fps_max <n>` and the
    redirect layer injected. Without that layer `-game` is ignored: `bin\launcher.dll` replaces it with the exe name.
    `fps_max` is not saved in config.cfg, so it is passed on every start (`launcher.ini`, default 0 = uncapped).
+   The launcher also passes `+cl_ignore_vpk_assocation 1` unless `launcher.ini` has `vpk_association=1` (see the main README).
 3. First run only (no `config.cfg` in `My Games\Left 4 Dead 2\config\cfg\`; the redirect layer moves the game's `cfg\`
    there): add `-w <W> -h <H> -freq <Hz>` (primary monitor), `-forcenovsync` and `+exec mod_display_defaults.cfg`.
    Once the engine has written `config\cfg\video.txt`, the launcher sets `setting.mat_vsync "0"` in it one time

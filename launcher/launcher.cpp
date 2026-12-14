@@ -296,7 +296,7 @@ static bool ResolveStateRoot() {
 }
 
 // ---------------------------------------------------------------- launcher config
-struct LauncherConfig { std::wstring renderer, window, updates, extraArgs, fpsMax; } cfg;
+struct LauncherConfig { std::wstring renderer, window, updates, extraArgs, fpsMax, vpkAssoc; } cfg;
 
 static void LoadLauncherConfig() {
     std::wstring ini = P.config + L"launcher.ini";
@@ -312,6 +312,9 @@ static void LoadLauncherConfig() {
             "updates=on\r\n"
             "; fps_max: frame cap passed on every start (0 = uncapped; the game does not save it)\r\n"
             "fps_max=0\r\n"
+            "; vpk_association: 1 = let the game register .vpk files (runs bin\\addoninstaller.exe as\r\n"
+            ";   administrator = a UAC prompt); 0 = never ask (default)\r\n"
+            "vpk_association=0\r\n"
             "; extra game arguments, e.g. -console\r\n"
             "extra_args=\r\n";
         WriteAll(ini, def, strlen(def));
@@ -322,6 +325,7 @@ static void LoadLauncherConfig() {
     GetPrivateProfileStringW(L"launcher", L"updates", L"on", buf, 1024, ini.c_str()); cfg.updates = buf;
     GetPrivateProfileStringW(L"launcher", L"extra_args", L"", buf, 1024, ini.c_str()); cfg.extraArgs = buf;
     GetPrivateProfileStringW(L"launcher", L"fps_max", L"0", buf, 1024, ini.c_str()); cfg.fpsMax = buf;
+    GetPrivateProfileStringW(L"launcher", L"vpk_association", L"0", buf, 1024, ini.c_str()); cfg.vpkAssoc = buf;
     if (cfg.fpsMax.empty() || cfg.fpsMax.find_first_not_of(L"0123456789") != std::wstring::npos) {
         Log(L"fps_max '%s' is not a number, using 0", cfg.fpsMax.c_str());
         cfg.fpsMax = L"0";
@@ -655,16 +659,17 @@ static bool BuildCommandLine(std::wstring& cmdline) {
     bool firstRun = !FileExists(P.config + L"cfg\\config.cfg") && !FileExists(P.gameDir + L"\\cfg\\config.cfg");
     if (!firstRun && !opt.dryRun) ApplyVsyncDefaultOnce();
     args.push_back(L"+fps_max"); args.push_back(cfg.fpsMax);   // not saved by the game: pass every start
+    // The main menu runs bin\addoninstaller.exe /register (requireAdministrator) when .vpk has no file
+    // association; CreateProcess fails with 740 and gameui retries with ShellExecute "runas" = a UAC
+    // prompt that blocks the game until answered. Off by default (launcher.ini vpk_association=1 = vanilla).
+    // Tests always keep it off.
+    if (opt.test || cfg.vpkAssoc != L"1") { args.push_back(L"+cl_ignore_vpk_assocation"); args.push_back(L"1"); }
     if (opt.test) {
         for (auto* a : { L"-windowed", L"-w", L"1280", L"-h", L"720", L"-nosound" }) args.push_back(a);
         // Test only: answer the one-time "Welcome to the Steam Cloud" dialog in advance with "do not
         // sync" (the engine reads HKCU\Software\Valve\Steam\Apps\550 "Cloud", which the redirect layer
         // serves from config\registry.txt). Players see the dialog and choose themselves.
         if (!opt.dryRun) SeedTestCloudChoice();
-        // Test only: the main menu runs bin\addoninstaller.exe /register (requireAdministrator) when no
-        // .vpk file association exists, and falls back to ShellExecute "runas" = a UAC prompt on the
-        // desktop that blocks the game. Players keep the vanilla behaviour (prompt once, or "do not ask").
-        args.push_back(L"+cl_ignore_vpk_assocation"); args.push_back(L"1");
     } else {
         if (firstRun) {
             DEVMODEW dm{}; dm.dmSize = sizeof(dm);
@@ -735,9 +740,12 @@ static int StartGame(const std::wstring& cmdline) {
     SetEnvironmentVariableW(L4D2MOD_ENV_GAMEDIR, P.gameDir.c_str());
     SetEnvironmentVariableW(L4D2MOD_ENV_STEAMDIR, P.steamDir.c_str());
     SetEnvironmentVariableW(L"__COMPAT_LAYER", L"HighDpiAware");
-    SetEnvironmentVariableW(L"DXVK_CONFIG_FILE", (P.gameDir + L"\\dxvk.conf").c_str());
-    SetEnvironmentVariableW(L"DXVK_STATE_CACHE_PATH", (P.cache + L"dxvk").c_str());
-    SetEnvironmentVariableW(L"DXVK_LOG_PATH", (P.logs + L"dxvk").c_str());
+    // DXVK only exists on the Vulkan path (-vulkan loads bin\dxvk_d3d9.dll); with dx9 the game uses the
+    // system d3d9.dll, so keep the environment vanilla there.
+    bool vk = !EqI(cfg.renderer, L"dx9");
+    SetEnvironmentVariableW(L"DXVK_CONFIG_FILE", vk ? (P.gameDir + L"\\dxvk.conf").c_str() : nullptr);
+    SetEnvironmentVariableW(L"DXVK_STATE_CACHE_PATH", vk ? (P.cache + L"dxvk").c_str() : nullptr);
+    SetEnvironmentVariableW(L"DXVK_LOG_PATH", vk ? (P.logs + L"dxvk").c_str() : nullptr);
 
     STARTUPINFOW si{ sizeof(si) };
     if (opt.test) {
