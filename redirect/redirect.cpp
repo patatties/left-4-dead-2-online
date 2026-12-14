@@ -263,6 +263,22 @@ bool MapPath(const std::wstring& full, Op op, std::wstring& out, bool& deny) {
         return true;
     }
 
+    // The engine's "Steam config directory" is <install>\left4dead2.exe\platform\config (a path
+    // that never exists in the Steam folder). It holds user settings: serverbrowser.vdf (favourite
+    // and recent servers, filters) and ingamedialogconfig.vdf. They belong in config\, not cache\.
+    static const std::wstring kSteamCfg = L"left4dead2.exe\\platform\\config";
+    if (StartsWithI(rel, kSteamCfg) && (rel.size() == kSteamCfg.size() || rel[kSteamCfg.size()] == L'\\')) {
+        std::wstring tail = rel.substr(kSteamCfg.size());
+        std::wstring target = g.config + L"platform" + tail;
+        if (op != OpDelete && op != OpFind && !tail.empty() && !Exists(target)) {
+            std::wstring old = g.overlay + rel;   // earlier builds kept it in the overlay
+            DWORD a = 0;
+            if (Exists(old, &a) && !(a & FILE_ATTRIBUTE_DIRECTORY)) { EnsureParent(target); o_CopyFileW(old.c_str(), target.c_str(), TRUE); }
+        }
+        out = target;
+        return true;
+    }
+
     // Inside the Steam folder: copy-on-write overlay, never touch the real files.
     std::wstring ov = g.overlay + rel;
     DWORD ovAttr = 0, realAttr = 0;

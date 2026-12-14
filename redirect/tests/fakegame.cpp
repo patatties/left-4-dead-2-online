@@ -51,6 +51,11 @@ int main(int argc, char** argv) {
     // 5. relative write into the (fake) Steam dir -> overlay
     Check(WriteText("left4dead2\\cfg\\config.cfg", "wb", "steam-side\n"), "write Steam-relative left4dead2/cfg/config.cfg");
     Check(ReadText("left4dead2\\cfg\\config.cfg") == "steam-side\n", "read back Steam-relative file via overlay");
+    // 5a. engine "Steam config directory" <install>\left4dead2.exe\platform\config -> config\platform
+    CreateDirectoryA("left4dead2.exe", nullptr); CreateDirectoryA("left4dead2.exe\\platform", nullptr);
+    CreateDirectoryA("left4dead2.exe\\platform\\config", nullptr);
+    Check(WriteText("left4dead2.exe\\platform\\config\\serverbrowser.vdf", "wb", "\"Filters\"{}\n"), "write Steam config dir serverbrowser.vdf");
+    Check(ReadText("left4dead2.exe\\platform\\config\\serverbrowser.vdf") == "\"Filters\"{}\n", "read back serverbrowser.vdf");
     // 5b. GAME_ROOT (parent of the -game dir) falls through to the Steam folder for reads (sv_consistency)
     Check(ReadText(G + "\\..\\left4dead2_dlc1\\pak01_dir.vpk") == "vpk", "read via GAME_ROOT falls through to Steam");
     // 6. append to an existing Steam file -> copy-on-write

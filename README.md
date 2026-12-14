@@ -21,6 +21,7 @@ Status: early development, no playable release yet.
 | `fps_max` | `0` | frame cap passed on every start (`+fps_max`); 0 = uncapped |
 | `vpk_association` | `0` | `0`: the game never asks to register `.vpk` addon files (`+cl_ignore_vpk_assocation 1`). `1`: vanilla behaviour, the main menu runs `bin\addoninstaller.exe /register` as administrator, which shows a Windows UAC prompt. |
 | `hud_safe_zone` | `16:9` | `16:9`: on screens wider than 16:9 (21:9, 32:9) the HUD (team status, weapons, health, kill feed, chat, ...) is kept inside a centred 16:9 zone instead of the screen edges. The launcher decides per start from `-w`/`-h`, then the saved resolution in `video.txt`, then the desktop. `off`: vanilla HUD. |
+| `lan` | `0` | `1`: games you host are for the local network only (`+sv_lan 1`: no Steam authentication, only local class-C addresses) and others may join with `connect <your LAN IP>` in the console (`+sv_allow_lobby_connect_only 0`). Leave at `0` for playing over the internet. |
 | `extra_args` | empty | extra game arguments; `-secure` and `-game` are refused |
 
 ## Launcher options
@@ -34,5 +35,16 @@ The Steam client must be running with an account that owns Left 4 Dead 2; the la
 | `--verify-vanilla` | packed builds only: re-check every unpacked game file in `cache\vanilla\` and repair damaged ones |
 | `--dry-run` | resolve everything and log the game command line, do not start |
 | `--window=...`, `--renderer=...` | override `launcher.ini` for this start |
+| `--lan`, `--lan=0` | override `lan` in `launcher.ini` for this start |
+
+## Multiplayer
+
+The game always runs with `-insecure` (no VAC). What that means:
+
+- **Friends and lobbies work as usual.** *Play Campaign > Play With Friends > Create New Campaign Lobby*, choose **Server Type: Local Server**, then *Invite Friends* (Steam overlay) or let friends join through Steam. Your game hosts a listen server; Steam connects your friends to it, also through NAT/relay, so no port forwarding is needed. An insecure server accepts normal (secure) clients, so friends should not need this mod; a friend who runs the mod can join you as well.
+- **Official and most community servers are VAC-secured and refuse you** while `-insecure` is on. In a lobby, *Official Dedicated* and *Best Available Dedicated* will not work; use *Local Server*. In the server browser only servers without the VAC shield can be joined (filter *Anti-cheat: not secure*).
+- **LAN:** start with `lan=1` (or `--lan`), host a game, and let the others type `connect <host LAN IP>` in the console (enable the console under Options > Keyboard/Mouse). The *Lan* tab of the server browser lists dedicated LAN servers only; a game hosted from the menu or with `map` does not show up there.
+- Steam must be running: Left 4 Dead 2 needs it for the licence, also for LAN games.
+- Server-side files of a game you host (`banned_user.cfg`, `banned_ip.cfg`, `listenserver.cfg`, `server.cfg`) live in `config\cfg\`, server logs (`log on`) in `logs\game\`, the server browser's favourites and history in `config\platform\serverbrowser.vdf`. Maps and other content downloaded from servers go to `cache\game\left4dead2\`.
 
 The launcher also accepts a game folder packed next to it (`<name>.bin`, `<name>.bin.001`, ...). That format exists only for private, local builds; such packs are never published here. It is unpacked once to `Documents\My Games\Left 4 Dead 2\cache\vanilla\` and reused on later starts.

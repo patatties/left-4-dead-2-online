@@ -28,6 +28,7 @@ param(
   [int]$StartTimeout = 120,
   # Extra steps after the main-menu shots, each "seconds|console command" (seconds = wait before the
   # command). Each command runs exactly once (alias guard), e.g. "0|jpeg","5|map c1m1_hotel","90|jpeg".
+  # "5|hook:key RETURN" or "5|hook:click 240 320" goes to the in-game test hook instead.
   [string[]]$Steps = @()
 )
 $ErrorActionPreference = 'Stop'
@@ -121,6 +122,8 @@ foreach ($st in $Steps) {
   $sec, $cmd = $st -split '\|', 2
   Start-Sleep -Seconds ([int]$sec)
   if ($gp.HasExited) { break }
+  # "hook:<line>" goes to the test hook (key/click posted to the game's own window), not the console.
+  if ($cmd -like 'hook:*') { Add-Content $ctl $cmd.Substring(5); Write-Host "hook: $($cmd.Substring(5))"; continue }
   Send-EngineOnce $cmd; Write-Host "step: $cmd"
 }
 # Engine screenshot, then quit through the console (clean exit writes config.cfg/video.txt).

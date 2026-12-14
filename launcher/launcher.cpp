@@ -64,7 +64,7 @@ enum {
 // ---------------------------------------------------------------- options
 struct Options {
     bool dryRun = false, test = false, quiet = false, noUpdate = false, updateOnly = false, verifyVanilla = false;
-    std::wstring steamDir, documents, target, window, renderer, updateApi;
+    std::wstring steamDir, documents, target, window, renderer, updateApi, lan;
     std::vector<std::wstring> gameArgs;
 } opt;
 
@@ -251,6 +251,7 @@ static void PrintHelp() {
     Log(L"  --update-api <url> tests only (with --test): use a local mock of the GitHub API");
     Log(L"  --renderer=vulkan|dx9            override config\\launcher.ini");
     Log(L"  --window=borderless|windowed|fullscreen|game");
+    Log(L"  --lan, --lan=0|1   host for the local network only (sv_lan 1, direct connect by IP allowed)");
     Log(L"  --steam-dir <dir>  Left 4 Dead 2 install dir (default: found via Steam)");
     Log(L"  --documents <dir>  replace the Documents folder (tests only)");
     Log(L"  --target <exe>     start this exe instead of left4dead2.exe (tests only)");
@@ -276,6 +277,8 @@ static bool ParseArgs(int& exitCode) {
         else if (a == L"--target") next(opt.target);
         else if (a.rfind(L"--window=", 0) == 0) opt.window = a.substr(9);
         else if (a.rfind(L"--renderer=", 0) == 0) opt.renderer = a.substr(11);
+        else if (a == L"--lan") opt.lan = L"1";
+        else if (a.rfind(L"--lan=", 0) == 0) opt.lan = a.substr(6);
         else if (a == L"--help" || a == L"-?" ) { PrintHelp(); exitCode = EXIT_OK; LocalFree(argv); return false; }
         else if (a.rfind(L"--", 0) == 0) { exitCode = Fail(EXIT_REFUSED, L"Unknown launcher option %s", a.c_str()); LocalFree(argv); return false; }
         else if (EqI(a, L"-noupdate")) opt.noUpdate = true;                          // updater flag, not for the game
@@ -310,7 +313,7 @@ static bool ResolveStateRoot() {
 }
 
 // ---------------------------------------------------------------- launcher config
-struct LauncherConfig { std::wstring renderer, window, updates, extraArgs, fpsMax, vpkAssoc, hudSafeZone; } cfg;
+struct LauncherConfig { std::wstring renderer, window, updates, extraArgs, fpsMax, vpkAssoc, hudSafeZone, lan; } cfg;
 
 static void LoadLauncherConfig() {
     std::wstring ini = P.config + L"launcher.ini";
@@ -332,6 +335,9 @@ static void LoadLauncherConfig() {
             "; hud_safe_zone: 16:9 = on screens wider than 16:9 keep the HUD in a centred 16:9 zone\r\n"
             ";   (default); off = vanilla HUD at the screen edges\r\n"
             "hud_safe_zone=16:9\r\n"
+            "; lan: 1 = games you host are for the local network only (sv_lan 1, no Steam\r\n"
+            ";   authentication) and others may join with 'connect <your LAN IP>'; 0 = normal (default)\r\n"
+            "lan=0\r\n"
             "; extra game arguments, e.g. -console\r\n"
             "extra_args=\r\n";
         WriteAll(ini, def, strlen(def));
@@ -344,6 +350,8 @@ static void LoadLauncherConfig() {
     GetPrivateProfileStringW(L"launcher", L"fps_max", L"0", buf, 1024, ini.c_str()); cfg.fpsMax = buf;
     GetPrivateProfileStringW(L"launcher", L"vpk_association", L"0", buf, 1024, ini.c_str()); cfg.vpkAssoc = buf;
     GetPrivateProfileStringW(L"launcher", L"hud_safe_zone", L"16:9", buf, 1024, ini.c_str()); cfg.hudSafeZone = buf;
+    GetPrivateProfileStringW(L"launcher", L"lan", L"0", buf, 1024, ini.c_str()); cfg.lan = buf;
+    if (!opt.lan.empty()) cfg.lan = opt.lan;
     if (cfg.fpsMax.empty() || cfg.fpsMax.find_first_not_of(L"0123456789") != std::wstring::npos) {
         Log(L"fps_max '%s' is not a number, using 0", cfg.fpsMax.c_str());
         cfg.fpsMax = L"0";
@@ -1285,6 +1293,14 @@ static bool BuildCommandLine(std::wstring& cmdline) {
     // prompt that blocks the game until answered. Off by default (launcher.ini vpk_association=1 = vanilla).
     // Tests always keep it off.
     if (opt.test || cfg.vpkAssoc != L"1") { args.push_back(L"+cl_ignore_vpk_assocation"); args.push_back(L"1"); }
+    // Multiplayer: nothing is needed for Steam lobbies (Play With Friends / invites); the engine
+    // defaults are right. lan=1 is for LAN parties: a server we host (console "map" or a lobby with
+    // "Local Server") only accepts class-C local clients, skips Steam authentication/heartbeat, and
+    // lets players join with "connect <ip>" (default sv_allow_lobby_connect_only 1 refuses that).
+    if (cfg.lan == L"1") {
+        for (auto* a : { L"+sv_lan", L"1", L"+sv_allow_lobby_connect_only", L"0" }) args.push_back(a);
+        Log(L"lan=1: hosting for the local network only (sv_lan 1, direct connect allowed)");
+    } else if (!cfg.lan.empty() && cfg.lan != L"0") Log(L"lan '%s' is not 0 or 1, using 0", cfg.lan.c_str());
     if (opt.test) {
         // Small window by default; a test may choose its own size with -w/-h (e.g. an ultrawide check).
         bool ownSize = false;
