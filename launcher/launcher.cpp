@@ -23,6 +23,7 @@
 #include <knownfolders.h>
 #include <tlhelp32.h>
 #include <bcrypt.h>
+#include <winver.h>
 #include <string>
 #include <vector>
 #include <cstdio>
@@ -63,7 +64,7 @@ enum {
 
 // ---------------------------------------------------------------- options
 struct Options {
-    bool dryRun = false, test = false, quiet = false, noUpdate = false, updateOnly = false, verifyVanilla = false;
+    bool dryRun = false, test = false, quiet = false, noUpdate = false, updateOnly = false, updated = false, verifyVanilla = false;
     std::wstring steamDir, documents, target, window, renderer, updateApi, lan;
     std::vector<std::wstring> gameArgs;
 } opt;
@@ -107,10 +108,25 @@ static void Log(const wchar_t* fmt, ...) {
     DWORD w; WriteFile(g_logFile, u.data(), (DWORD)u.size(), &w, nullptr);
 }
 
+// After an update the old launcher starts the new one and only then exits, so both run for a moment.
+// This version shares its log for renaming: the new launcher moves it to launcher.prev.log and the last lines of
+// the old one still end up there. v0.1.0 and v0.1.1 do not share it: wait for them (they exit at once).
 static void OpenLogFile() {
     std::wstring path = P.logs + L"launcher.log";
-    MoveFileExW(path.c_str(), (P.logs + L"launcher.prev.log").c_str(), MOVEFILE_REPLACE_EXISTING);
-    g_logFile = CreateFileW(path.c_str(), GENERIC_WRITE, FILE_SHARE_READ, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    const DWORD share = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
+    ULONGLONG t0 = GetTickCount64(), limit = opt.updated ? 10000 : 500;
+    for (;;) {
+        bool moved = MoveFileExW(path.c_str(), (P.logs + L"launcher.prev.log").c_str(), MOVEFILE_REPLACE_EXISTING) != 0 ||
+                     GetLastError() == ERROR_FILE_NOT_FOUND;
+        if (moved) g_logFile = CreateFileW(path.c_str(), GENERIC_WRITE, share, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (g_logFile != INVALID_HANDLE_VALUE || GetTickCount64() - t0 >= limit) break;
+        Sleep(50);
+    }
+    if (g_logFile == INVALID_HANDLE_VALUE) {
+        // Still held (an old launcher whose game is running): never lose the log of this start.
+        g_logFile = CreateFileW((P.logs + L"launcher.2.log").c_str(), GENERIC_WRITE, share, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+        Log(L"launcher.log is in use by another program; writing launcher.2.log");
+    }
     if (g_logFile != INVALID_HANDLE_VALUE && !g_logBuf.empty()) {
         std::wstring b; b.swap(g_logBuf);
         int n = WideCharToMultiByte(CP_UTF8, 0, b.c_str(), (int)b.size(), nullptr, 0, nullptr, nullptr);
@@ -271,7 +287,7 @@ static bool ParseArgs(int& exitCode) {
         else if (a == L"--update-only") opt.updateOnly = true;
         else if (a == L"--verify-vanilla") opt.verifyVanilla = true;
         else if (a == L"--update-api") next(opt.updateApi);
-        else if (a == L"--updated") {}                                                // set by the updater on relaunch
+        else if (a == L"--updated") opt.updated = true;                               // set by the updater on relaunch
         else if (a == L"--steam-dir") next(opt.steamDir);
         else if (a == L"--documents") next(opt.documents);
         else if (a == L"--target") next(opt.target);
@@ -429,6 +445,30 @@ static std::string BuildContainer(const std::string& stub, const std::string& mo
     return out;
 }
 
+// An unpacked mod part is usable when it was finished (.complete) and nobody removed its main files.
+static bool ModPartUsable(const std::wstring& dir) {
+    return FileExists(dir + L"\\.complete") && FileExists(dir + L"\\twofly.json") && FileExists(dir + L"\\launcher\\" L4D2MOD_REDIRECT_DLL);
+}
+
+// Temporary folders (<hash>.tmp<pid>) of earlier starts that were interrupted; not those of a running process.
+static void RemoveStaleModTemps() {
+    WIN32_FIND_DATAW fd;
+    HANDLE f = FindFirstFileW((P.cache + L"mod\\*.tmp*").c_str(), &fd);
+    if (f == INVALID_HANDLE_VALUE) return;
+    do {
+        std::wstring n = fd.cFileName;
+        DWORD pid = wcstoul(n.c_str() + n.rfind(L".tmp") + 4, nullptr, 10);
+        if (n.rfind(L".tmp") == std::wstring::npos || !(fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) || !pid) continue;
+        HANDLE h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+        DWORD code = 0;
+        bool running = h && GetExitCodeProcess(h, &code) && code == STILL_ACTIVE;
+        if (h) CloseHandle(h);
+        if (running) continue;
+        RemoveTree(P.cache + L"mod\\" + n);
+    } while (FindNextFileW(f, &fd));
+    FindClose(f);
+}
+
 // Repack: the mod part is the mod package zip (same format as the release asset).
 static bool ExtractPayload() {
     if (C.mod.empty()) return true;
@@ -437,7 +477,8 @@ static bool ExtractPayload() {
     std::wstring hex = Hex(sha, 8);
     std::wstring dst = P.cache + L"mod\\" + hex;
     P.modRoot = dst;
-    if (FileExists(dst + L"\\.complete")) { Log(L"mod part %s already extracted", hex.c_str()); return true; }
+    RemoveStaleModTemps();
+    if (ModPartUsable(dst)) { Log(L"mod part %s already extracted", hex.c_str()); return true; }
     std::wstring tmp = dst + L".tmp" + std::to_wstring(GetCurrentProcessId());
     std::wstring zip = tmp + L".zip";
     if (!WriteAll(zip, C.mod.data(), C.mod.size())) return Fail(EXIT_SETUP, L"cannot write %s", zip.c_str()), false;
@@ -446,8 +487,16 @@ static bool ExtractPayload() {
     DeleteFileW(zip.c_str());
     if (!ok) return Fail(EXIT_SETUP, L"Repack mod part cannot be unpacked: %s", FromUtf8(err).c_str()), false;
     WriteAll(tmp + L"\\.complete", "", 0);
-    if (!MoveFileExW(tmp.c_str(), dst.c_str(), 0) && !FileExists(dst + L"\\.complete"))
-        return Fail(EXIT_SETUP, L"cannot move the mod part into %s", dst.c_str()), false;
+    // Renaming a folder fails while any program (virus scanner, folder sync) has one of its new files open, and
+    // also when a half-finished folder of an earlier start is in the way. Wait a moment and clear that folder;
+    // if it still fails, this start simply uses the temporary folder.
+    if (!upd::commit_dir(tmp, dst, ModPartUsable, 3000, err)) {
+        if (!ModPartUsable(tmp)) return Fail(EXIT_SETUP, L"cannot move the mod part into %s (%s)", dst.c_str(), FromUtf8(err).c_str()), false;
+        Log(L"cannot move the mod part into %s (%s); using %s for this start", dst.c_str(), FromUtf8(err).c_str(), tmp.c_str());
+        P.modRoot = tmp;
+        return true;
+    }
+    if (!err.empty()) Log(L"mod part: %s", FromUtf8(err).c_str());
     Log(L"mod part %s (%zu files) extracted to %s", hex.c_str(), files.size(), dst.c_str());
     return true;
 }
@@ -496,7 +545,7 @@ static int WriteNewExe(const std::string& bytes) {
     // The first replacement in this run moves the running exe to <exe>.old. A second one (stub after
     // mod part) replaces the new, not running file directly: <exe>.old is still the running image.
     static bool replacedOnce = false;
-    bool ok = replacedOnce ? MoveFileExW(tmp.c_str(), P.self.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) != 0
+    bool ok = replacedOnce ? upd::move_retry(tmp, P.self, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)
                            : l4d2upd_replace_file_inplace(P.self.c_str(), tmp.c_str()) != 0;
     if (!ok) { Log(L"repack: cannot replace %s (error %lu)", P.self.c_str(), GetLastError()); DeleteFileW(tmp.c_str()); return L4D2UPD_OPS_READONLY; }
     replacedOnce = true;
@@ -508,6 +557,7 @@ static int OpsGetModVersion(void*, wchar_t* buf, size_t cap) {
     wcsncpy_s(buf, cap, v.c_str(), _TRUNCATE);
     return L4D2UPD_OPS_OK;
 }
+static std::string PatchStub(const std::string& stub, const std::wstring& ver, bool released);
 static int OpsReplaceModPart(void*, const wchar_t* zipPath, const wchar_t* ver) {
     Container c; std::string zip;
     if (!ReloadContainer(c) || !ReadAll(zipPath, zip) || zip.size() < 4 || zip.compare(0, 2, "PK") != 0) return L4D2UPD_OPS_FAIL;
@@ -524,7 +574,7 @@ static int OpsReplaceModPart(void*, const wchar_t* zipPath, const wchar_t* ver) 
             return L4D2UPD_OPS_FAIL;
         }
     }
-    int rc = WriteNewExe(BuildContainer(c.stub, zip, c.vref, c.version == 2));
+    int rc = WriteNewExe(BuildContainer(PatchStub(c.stub, ver, false), zip, c.vref, c.version == 2));
     if (rc == L4D2UPD_OPS_OK) Log(L"repack: mod part replaced in place with %s (vanilla part unchanged)", ver);
     return rc;
 }
@@ -538,8 +588,11 @@ static int OpsGetStubSha256(void*, char* hex65) {
     return L4D2UPD_OPS_OK;
 }
 
-// A released stub is built without the game icon (that icon never goes to GitHub). Copy the icon
-// resources of the running repack exe into the new stub, so the repack keeps its icon.
+// What Windows and TwoFly see of a repack exe comes from the resources of its stub:
+//   - icon: a released stub has the icon of the mod launcher (the game icon never goes to GitHub), so a new stub gets
+//     the icon resources of the running repack exe;
+//   - version: FileVersion/ProductVersion always say which version the MOD PART has. The mod part and the stub are
+//     replaced one by one, and a release can do without a new stub; so both replacements set it.
 struct ResCopy { HANDLE upd; bool ok; };
 static BOOL CALLBACK CopyResLang(HMODULE m, LPCWSTR type, LPCWSTR name, WORD lang, LONG_PTR p) {
     auto* c = (ResCopy*)p;
@@ -553,17 +606,91 @@ static BOOL CALLBACK CopyResName(HMODULE m, LPCWSTR type, LPWSTR name, LONG_PTR 
     EnumResourceLanguagesW(m, type, name, CopyResLang, p);
     return TRUE;
 }
-static bool CopyIconResources(const std::wstring& from, const std::wstring& to) {
-    HMODULE src = LoadLibraryExW(from.c_str(), nullptr, LOAD_LIBRARY_AS_DATAFILE | LOAD_LIBRARY_AS_IMAGE_RESOURCE);
-    if (!src) return false;
-    if (!FindResourceW(src, MAKEINTRESOURCEW(1), RT_GROUP_ICON)) { FreeLibrary(src); return true; }   // nothing to copy
+struct ResId { std::wstring type, name; WORD typeId, nameId, lang; };
+static BOOL CALLBACK ListResLang(HMODULE, LPCWSTR type, LPCWSTR name, WORD lang, LONG_PTR p) {
+    ResId r{}; r.lang = lang;
+    if (IS_INTRESOURCE(type)) r.typeId = (WORD)(ULONG_PTR)type; else r.type = type;
+    if (IS_INTRESOURCE(name)) r.nameId = (WORD)(ULONG_PTR)name; else r.name = name;
+    ((std::vector<ResId>*)p)->push_back(r);
+    return TRUE;
+}
+static BOOL CALLBACK ListResName(HMODULE m, LPCWSTR type, LPWSTR name, LONG_PTR p) {
+    EnumResourceLanguagesW(m, type, name, ListResLang, p);
+    return TRUE;
+}
+
+// One node of a VS_VERSIONINFO tree. Every node starts on 4 bytes, so padding inside it is correct as well.
+static std::string VerNode(const wchar_t* key, WORD type, const void* value, size_t bytes, WORD valueLen, const std::vector<std::string>& children = {}) {
+    std::string b(6, '\0');
+    b.append((const char*)key, (wcslen(key) + 1) * sizeof(wchar_t));
+    auto pad = [&b] { while (b.size() % 4) b += '\0'; };
+    pad();
+    b.append((const char*)value, bytes);
+    for (auto& c : children) { pad(); b += c; }
+    WORD h[3] = { (WORD)b.size(), valueLen, type };
+    memcpy(&b[0], h, sizeof(h));
+    return b;
+}
+static std::string VersionResource(const std::wstring& ver) {
+    upd::SemVer v = upd::parse_semver(ToUtf8(ver));
+    VS_FIXEDFILEINFO f{};
+    f.dwSignature = 0xFEEF04BD; f.dwStrucVersion = 0x10000; f.dwFileOS = VOS_NT_WINDOWS32; f.dwFileType = VFT_APP;
+    f.dwFileVersionMS = f.dwProductVersionMS = MAKELONG((WORD)v.minor, (WORD)v.major);
+    f.dwFileVersionLS = f.dwProductVersionLS = MAKELONG(0, (WORD)v.patch);
+    std::vector<std::string> strings;
+    auto add = [&](const wchar_t* k, const std::wstring& s) { strings.push_back(VerNode(k, 1, s.c_str(), (s.size() + 1) * 2, (WORD)(s.size() + 1))); };
+    add(L"CompanyName", L"patatties"); add(L"FileDescription", L"Left 4 Dead 2"); add(L"ProductName", L"Left 4 Dead 2");   // like build-repack.ps1
+    add(L"OriginalFilename", L"Left 4 Dead 2.exe");
+    add(L"FileVersion", ver); add(L"ProductVersion", ver); add(L"Comments", L"mod " + ver);
+    std::string table = VerNode(L"040904B0", 1, nullptr, 0, 0, strings);
+    DWORD tr = MAKELONG(0x409, 1200);
+    std::string var = VerNode(L"Translation", 0, &tr, sizeof(tr), sizeof(tr));
+    return VerNode(L"VS_VERSION_INFO", 0, &f, sizeof(f), sizeof(f),
+                   { VerNode(L"StringFileInfo", 1, nullptr, 0, 0, { table }), VerNode(L"VarFileInfo", 1, nullptr, 0, 0, { var }) });
+}
+
+// Sets the version resource of the exe file "to"; with icons also the icon resources of the running exe.
+static bool UpdateStubResources(const std::wstring& to, const std::wstring& ver, bool icons) {
+    HMODULE src = nullptr;
+    if (icons) {
+        src = LoadLibraryExW(P.self.c_str(), nullptr, LOAD_LIBRARY_AS_DATAFILE | LOAD_LIBRARY_AS_IMAGE_RESOURCE);
+        if (!src) return false;
+        if (!FindResourceW(src, MAKEINTRESOURCEW(1), RT_GROUP_ICON)) icons = false;   // nothing to copy
+    }
+    // What the new stub has of these is removed first, so nothing of it stays next to ours.
+    std::vector<ResId> old;
+    if (HMODULE m = LoadLibraryExW(to.c_str(), nullptr, LOAD_LIBRARY_AS_DATAFILE | LOAD_LIBRARY_AS_IMAGE_RESOURCE)) {
+        EnumResourceNamesW(m, RT_VERSION, ListResName, (LONG_PTR)&old);
+        if (icons) { EnumResourceNamesW(m, RT_ICON, ListResName, (LONG_PTR)&old); EnumResourceNamesW(m, RT_GROUP_ICON, ListResName, (LONG_PTR)&old); }
+        FreeLibrary(m);
+    }
     HANDLE upd = BeginUpdateResourceW(to.c_str(), FALSE);
-    if (!upd) { FreeLibrary(src); return false; }
+    if (!upd) { if (src) FreeLibrary(src); return false; }
     ResCopy c{ upd, true };
-    EnumResourceNamesW(src, RT_ICON, CopyResName, (LONG_PTR)&c);
-    EnumResourceNamesW(src, RT_GROUP_ICON, CopyResName, (LONG_PTR)&c);
-    FreeLibrary(src);
+    for (auto& r : old)
+        UpdateResourceW(upd, r.typeId ? MAKEINTRESOURCEW(r.typeId) : r.type.c_str(), r.nameId ? MAKEINTRESOURCEW(r.nameId) : r.name.c_str(), r.lang, nullptr, 0);
+    if (icons) {
+        EnumResourceNamesW(src, RT_ICON, CopyResName, (LONG_PTR)&c);
+        EnumResourceNamesW(src, RT_GROUP_ICON, CopyResName, (LONG_PTR)&c);
+    }
+    if (src) FreeLibrary(src);
+    std::string vi = VersionResource(ver);
+    if (!UpdateResourceW(upd, RT_VERSION, MAKEINTRESOURCEW(1), 0x409, &vi[0], (DWORD)vi.size())) c.ok = false;
     return EndUpdateResourceW(upd, !c.ok) && c.ok;
+}
+
+// The stub with version "ver" (and, for a stub from a release, our icon). Unchanged if that fails.
+static std::string PatchStub(const std::string& stub, const std::wstring& ver, bool released) {
+    std::wstring tmp = P.cache + L"stub-" + std::to_wstring(GetCurrentProcessId()) + L".exe";
+    std::string out;
+    bool ok = false;
+    for (int i = 0; i < 5 && !ok; ++i) {   // a virus scanner may hold a new exe for a moment
+        if (i) Sleep(200);
+        ok = WriteAll(tmp, stub.data(), stub.size()) && UpdateStubResources(tmp, ver, released) && ReadAll(tmp, out) && out.size() > 2;
+    }
+    if (!ok) Log(L"repack: could not set the %s of the stub (error %lu); using it as it is", released ? L"icon and version" : L"version", GetLastError());
+    DeleteFileW(tmp.c_str());
+    return ok ? out : stub;
 }
 
 static int OpsReplaceStub(void*, const wchar_t* stubPath, const wchar_t* ver) {
@@ -574,11 +701,7 @@ static int OpsReplaceStub(void*, const wchar_t* stubPath, const wchar_t* ver) {
         Log(L"repack: new stub %s does not understand the vanilla part (container v2); kept the current stub", ver);
         return L4D2UPD_OPS_FAIL;
     }
-    std::wstring tmp = P.cache + L"stub-" + std::to_wstring(GetCurrentProcessId()) + L".exe";
-    if (WriteAll(tmp, stub.data(), stub.size()) && CopyIconResources(P.self, tmp)) ReadAll(tmp, stub);
-    else Log(L"repack: could not copy the icon into the new stub; using it without");
-    DeleteFileW(tmp.c_str());
-    int rc = WriteNewExe(BuildContainer(stub, c.mod, c.vref, c.version == 2));
+    int rc = WriteNewExe(BuildContainer(PatchStub(stub, ver, true), c.mod, c.vref, c.version == 2));
     if (rc == L4D2UPD_OPS_OK) Log(L"repack: stub replaced in place with %s", ver);
     return rc;
 }
@@ -1212,11 +1335,11 @@ static bool WantHudSafeZone() {
 
 static bool BuildGameDir() {
     std::wstring script = P.modRoot + L"\\display\\tools\\Build-DisplayOverlay.ps1";
-    // Version label: the stub's own version, unless the repack's mod part was updated to another one
-    // (then that version, without the stub's commit hash).
+    // Version label: the launcher's own version, unless the mod files in use are from another one (repack with
+    // an updated mod part, or the cache overlay of a read-only install): then that version, without our commit hash.
     std::wstring modVer = W(L4D2MOD_VERSION);
     bool release = L4D2MOD_RELEASE != 0;
-    if (P.repack) {
+    {
         std::wstring v = ModVersionFromTwofly(P.modRoot);
         if (!v.empty() && v != modVer && v.find_first_not_of(L"0123456789.-abcdefghijklmnopqrstuvwxyz") == std::wstring::npos) { modVer = v; release = true; }
     }

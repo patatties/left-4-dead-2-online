@@ -18,7 +18,7 @@ static int g_fail = 0, g_checks = 0;
 #define CHECK(c) do { g_checks++; if (!(c)) { g_fail++; printf("    FAIL %s:%d  %s\n", __FILE__, __LINE__, #c); } } while (0)
 
 // ---------------------------------------------------------------- mock HTTP server
-struct Route { int status = 200; std::string body; int delay_ms = 0; bool drop = false; };
+struct Route { int status = 200; std::string body; int delay_ms = 0; bool drop = false; std::string headers; };
 struct Mock {
     SOCKET ls = INVALID_SOCKET;
     int port = 0;
@@ -57,7 +57,7 @@ struct Mock {
         if (!found) r.status = 404;
         for (int t = 0; t < r.delay_ms && !stop; t += 50) Sleep(50);
         if (r.drop) { closesocket(c); return; }
-        std::string resp = "HTTP/1.1 " + std::to_string(r.status) + " X\r\nContent-Length: " + std::to_string(r.body.size()) + "\r\nConnection: close\r\n\r\n" + r.body;
+        std::string resp = "HTTP/1.1 " + std::to_string(r.status) + " X\r\nContent-Length: " + std::to_string(r.body.size()) + "\r\n" + r.headers + "Connection: close\r\n\r\n" + r.body;
         size_t off = 0;
         while (off < resp.size()) { int n = send(c, resp.data() + off, (int)(resp.size() - off), 0); if (n <= 0) break; off += n; }
         shutdown(c, SD_SEND);
@@ -72,6 +72,10 @@ struct Mock {
     void set(const std::string &path, const std::string &body, int status = 200, int delay = 0, bool drop = false) {
         std::lock_guard<std::mutex> lk(m);
         Route r; r.status = status; r.body = body; r.delay_ms = delay; r.drop = drop; routes[path] = r;
+    }
+    void redirect(const std::string &path, const std::string &to, int status = 302) {
+        std::lock_guard<std::mutex> lk(m);
+        Route r; r.status = status; r.headers = "Location: " + to + "\r\n"; routes[path] = r;
     }
     int hit(const std::string &p) { std::lock_guard<std::mutex> lk(m); return hits.count(p) ? hits[p] : 0; }
     int total_hits() { std::lock_guard<std::mutex> lk(m); int n = 0; for (auto &h : hits) n += h.second; return n; }
@@ -126,7 +130,8 @@ struct Scenario {
         L4d2UpdOptions o = {};
         o.size = sizeof o; o.current_version = cur; o.exe_path = exe.c_str(); o.install_root = root.c_str();
         o.command_line = cmd.c_str(); o.data_dir = data.c_str(); o.allow_http = 1; o.timeout_ms = 3000;
-        apibase = widen(mock.base()); o.api_base = apibase.c_str();
+        if (apibase.empty()) apibase = widen(mock.base());   // once: earlier options keep pointing to it
+        o.api_base = apibase.c_str();
         return o;
     }
     std::wstring apibase;
@@ -155,6 +160,21 @@ struct Scenario {
         mock.set("/dl/" + zname, zipbytes);
         mock.set("/dl/checksums.txt", sums);
     }
+    // The same release through the github.com pages instead of the API: releases/latest redirects to the tag page,
+    // the assets live under releases/download/<tag>/ (and redirect to a CDN, like the real site).
+    void publish_web(const std::string &tag) {
+        const std::string R = "/patatties/left-4-dead-2-online/releases";
+        std::string zname = "left-4-dead-2-mod-" + semver_string(parse_semver(tag)) + ".zip";
+        mock.redirect(R + "/latest", mock.base() + R + "/tag/" + tag);
+        for (auto n : {zname, std::string("checksums.txt"), std::string("left-4-dead-2-stub.exe")})
+            mock.redirect(R + "/download/" + tag + "/" + n, mock.base() + "/dl/" + n);
+    }
+    void legacy_state(const std::string &ver, const std::wstring &overlay = L"") {   // written by the v0.1.x updaters
+        mkdirs(join(data, L"cache"));
+        std::string t = "mod_version=" + ver + "\r\noverlay_dir=" + narrow(overlay) + "\r\n";
+        write_file(legacy_path(), t.data(), t.size());
+    }
+    std::wstring legacy_path() { return join(join(data, L"cache"), L"updater.state"); }
     std::string slurp(const std::wstring &rel) { std::string s; read_file(join(root, rel), s); return s; }
 };
 
@@ -345,7 +365,7 @@ static void t_readonly_fallback() {
     CHECK(run(o, r) == L4D2UPD_UPDATED);
     CHECK(r.used_cache_fallback == 1 && r.restart_required == 0);
     std::wstring ov = r.active_mod_dir;
-    CHECK(ov == join(join(s.data, L"cache"), L"mod-overlay"));
+    CHECK(ov.find(join(join(s.data, L"cache"), L"overlays")) == 0);
     std::string c; CHECK(read_file(join(ov, L"display\\new.txt"), c) && c == "NEW-v0.2.0");
     CHECK(s.slurp(L"launcher\\left-4-dead-2.exe") == "OLDEXE");           // running exe untouched
     wchar_t buf[520]; CHECK(l4d2upd_active_overlay(&o, buf, 520) && std::wstring(buf) == ov);
@@ -418,6 +438,19 @@ static void t_repack() {
         CHECK(run(o, r) == L4D2UPD_UPDATED && r.used_cache_fallback == 1);
         std::string c; CHECK(read_file(join(std::wstring(r.active_mod_dir), L"display\\new.txt"), c) && c == "NEW-v0.2.0");
     }
+    {   // ... and a later start finds it, compared with the mod part (not with the version of the stub)
+        fr = FakeRepack(); fr.replace_rc = L4D2UPD_OPS_READONLY; Scenario s; s.publish("v0.2.0");
+        auto o = s.opts(L"0.2.0"); o.mode = L4D2UPD_MODE_REPACK; o.repack = &ops;
+        wchar_t buf[520];
+        CHECK(run(o, r) == L4D2UPD_UPDATED && l4d2upd_active_overlay(&o, buf, 520) && std::wstring(buf) == r.active_mod_dir);
+        CHECK(run(o, r) == L4D2UPD_UP_TO_DATE && fr.calls == 1);
+    }
+    {   // stub listed but its download is damaged or missing: the mod part stays as well (both or nothing)
+        fr = FakeRepack(); Scenario s; s.publish("v0.2.0", {}, true, true, false, true);
+        auto o = s.opts(); o.mode = L4D2UPD_MODE_REPACK; o.repack = &ops;
+        s.mock.set("/dl/left-4-dead-2-stub.exe", "TAMPERED"); CHECK(run(o, r) == L4D2UPD_CHECKSUM_FAILED && fr.calls == 0 && fr.stub_calls == 0);
+        s.mock.set("/dl/left-4-dead-2-stub.exe", "", 404); CHECK(run(o, r) == L4D2UPD_ERROR && fr.calls == 0);
+    }
     {   // failure inside the repack: reported, nothing recorded, next start retries
         fr = FakeRepack(); fr.replace_rc = L4D2UPD_OPS_FAIL; Scenario s; s.publish("v0.2.0");
         auto o = s.opts(); o.mode = L4D2UPD_MODE_REPACK; o.repack = &ops;
@@ -453,6 +486,147 @@ static void t_log_and_cleanup() {
     CHECK(!file_exists(s.exe + L".old"));
 }
 
+// ---- every install uses its own version (v0.1.x shared one cache\updater.state) ----
+static void t_legacy_shared_state() {
+    Scenario s; s.publish("v0.2.0"); s.legacy_state("0.2.0");   // another install already went to 0.2.0
+    auto o = s.opts(L"0.1.0"); L4d2UpdReport r;
+    CHECK(run(o, r) == L4D2UPD_UPDATED);
+    CHECK(s.slurp(L"launcher\\left-4-dead-2.exe") == "NEWEXE-v0.2.0");
+    CHECK(!file_exists(s.legacy_path()));                       // an old install elsewhere is no longer held back by it
+    s.legacy_state("9.9.9"); s.cmd = L"x.exe --no-update"; o = s.opts(L"0.2.0");
+    CHECK(run(o, r) == L4D2UPD_DEFERRED && std::wstring(r.installed_version) == L"0.2.0");
+    CHECK(!file_exists(s.legacy_path()));                       // also without an update check
+    s.legacy_state("9.9.9"); s.cmd = L"x.exe --updated"; o = s.opts(L"0.2.0");
+    CHECK(run(o, r) == L4D2UPD_SKIPPED && !file_exists(s.legacy_path()));   // relaunched by an old updater
+}
+static void t_two_installs() {
+    Scenario s; s.publish("v0.2.0");
+    std::wstring root2 = join(s.dir, L"other\\mod"), exe2 = join(root2, L"launcher\\left-4-dead-2.exe");
+    mkdirs(parent_dir(exe2)); write_file(exe2, "OLDEXE", 6);
+    auto a = s.opts(), b = s.opts(); b.exe_path = exe2.c_str(); b.install_root = root2.c_str();
+    L4d2UpdReport r;
+    CHECK(run(a, r) == L4D2UPD_UPDATED);
+    CHECK(run(b, r) == L4D2UPD_UPDATED);                        // same data dir, still updates itself
+    std::string c; CHECK(read_file(exe2, c) && c == "NEWEXE-v0.2.0");
+    // an older exe put back at the same place is an old install again
+    write_file(s.exe, "OLDEXE", 6);
+    CHECK(run(a, r) == L4D2UPD_UPDATED && s.slurp(L"launcher\\left-4-dead-2.exe") == "NEWEXE-v0.2.0");
+}
+static void t_overlay_per_install() {
+    Scenario s; s.publish("v0.2.0");
+    const std::string Z = "/dl/left-4-dead-2-mod-0.2.0.zip";
+    std::wstring blocker = join(s.dir, L"blocker.txt"); write_file(blocker, "x", 1);
+    std::wstring badroot = join(blocker, L"mod");
+    auto ro = s.opts(); ro.install_root = badroot.c_str();      // read-only install
+    L4d2UpdReport r; wchar_t buf[520];
+    CHECK(run(ro, r) == L4D2UPD_UPDATED && r.used_cache_fallback == 1);
+    std::wstring ov = r.active_mod_dir;
+    // a second install does not see that overlay as its own and updates itself; the overlay stays
+    std::wstring root2 = join(s.dir, L"other\\mod"), exe2 = join(root2, L"launcher\\left-4-dead-2.exe");
+    mkdirs(parent_dir(exe2)); write_file(exe2, "OLDEXE", 6);
+    auto b = s.opts(); b.exe_path = exe2.c_str(); b.install_root = root2.c_str();
+    CHECK(!l4d2upd_active_overlay(&b, buf, 520));
+    CHECK(run(b, r) == L4D2UPD_UPDATED && r.used_cache_fallback == 0);
+    CHECK(l4d2upd_active_overlay(&ro, buf, 520) && ov == buf);
+    int n = s.mock.hit(Z);
+    CHECK(run(ro, r) == L4D2UPD_UP_TO_DATE && std::wstring(r.installed_version) == L"0.2.0" && s.mock.hit(Z) == n);   // no new download
+    // overlay folder deleted by the user: fetched again, once
+    remove_tree(ov);
+    CHECK(!l4d2upd_active_overlay(&ro, buf, 520));
+    CHECK(run(ro, r) == L4D2UPD_UPDATED && s.mock.hit(Z) == n + 1 && l4d2upd_active_overlay(&ro, buf, 520));
+    // install moved: its own (old) version again, with a new overlay; the record of the old place is dropped
+    std::wstring moved = join(s.dir, L"moved.exe");
+    MoveFileExW(s.exe.c_str(), moved.c_str(), 0);
+    auto m = ro; m.exe_path = moved.c_str();
+    CHECK(!l4d2upd_active_overlay(&m, buf, 520));
+    CHECK(run(m, r) == L4D2UPD_UPDATED && s.mock.hit(Z) == n + 2 && r.used_cache_fallback == 1);
+    CHECK(!dir_exists(ov));
+    CHECK(run(m, r) == L4D2UPD_UP_TO_DATE && s.mock.hit(Z) == n + 2);
+    // the install itself became as new as the overlay (replaced by hand): overlay no longer used
+    auto m2 = m; m2.current_version = L"0.2.0";
+    CHECK(run(m2, r) == L4D2UPD_UP_TO_DATE && !l4d2upd_active_overlay(&m2, buf, 520));
+}
+// ---- release lookup without the API (60 anonymous requests per hour per IP) ----
+static void t_web_route() {
+    const std::string API = "/repos/patatties/left-4-dead-2-online/releases/latest", R = "/patatties/left-4-dead-2-online/releases";
+    L4d2UpdReport r;
+    {   // API rate limited: the update still works, the API is not even asked
+        Scenario s; s.publish("v0.2.0"); s.publish_web("v0.2.0"); s.mock.set(API, "{\"message\":\"rate limit\"}", 403);
+        auto o = s.opts();
+        CHECK(run(o, r) == L4D2UPD_UPDATED && s.slurp(L"launcher\\left-4-dead-2.exe") == "NEWEXE-v0.2.0");
+        CHECK(s.mock.hit(API) == 0);
+        o = s.opts(L"0.2.0"); CHECK(run(o, r) == L4D2UPD_UP_TO_DATE && std::wstring(r.latest_version) == L"0.2.0");
+    }
+    {   // checksums still decide
+        Scenario s; s.publish("v0.2.0", {}, false); s.publish_web("v0.2.0"); s.mock.set(API, "", 403);
+        auto o = s.opts(); CHECK(run(o, r) == L4D2UPD_CHECKSUM_FAILED && s.slurp(L"launcher\\left-4-dead-2.exe") == "OLDEXE");
+        s.mock.set(R + "/download/v0.2.0/checksums.txt", "", 404);
+        CHECK(run(o, r) == L4D2UPD_CHECKSUM_FAILED && s.slurp(L"launcher\\left-4-dead-2.exe") == "OLDEXE");
+    }
+    {   // no release yet: GitHub redirects to the plain releases page
+        Scenario s; s.mock.redirect(R + "/latest", s.mock.base() + R); s.mock.set(API, "", 403);
+        auto o = s.opts(); CHECK(run(o, r) == L4D2UPD_UP_TO_DATE);
+    }
+    {   // renamed repository: one more redirect, assets from the new name
+        Scenario s; s.publish("v0.2.0"); s.publish_web("v0.2.0"); s.mock.set(API, "", 403);
+        s.mock.redirect(R + "/latest", s.mock.base() + "/patatties/new-name/releases/latest", 301);
+        s.mock.redirect("/patatties/new-name/releases/latest", s.mock.base() + R + "/tag/v0.2.0");
+        auto o = s.opts(); CHECK(run(o, r) == L4D2UPD_UPDATED);
+    }
+    {   // website unusable: the API is the fallback
+        Scenario s; s.publish("v0.2.0"); s.mock.set(R + "/latest", "down", 503);
+        auto o = s.opts(); CHECK(run(o, r) == L4D2UPD_UPDATED && s.mock.hit(API) == 1);
+    }
+    {   // both refused: the game starts, the log says why
+        Scenario s; s.mock.set(R + "/latest", "", 429); s.mock.set(API, "{}", 403);
+        s.mock.routes[API].headers = "X-RateLimit-Remaining: 0\r\nX-RateLimit-Reset: 4102444800\r\n";
+        auto o = s.opts(); CHECK(run(o, r) == L4D2UPD_OFFLINE);
+        std::string l = readlog(s);
+        CHECK(l.find("HTTP 429") != std::string::npos && l.find("HTTP 403") != std::string::npos && l.find("rate limit reached") != std::string::npos);
+    }
+    {   // endless redirects end quickly
+        Scenario s; s.mock.redirect(R + "/latest", s.mock.base() + R + "/latest"); s.mock.set(API, "", 403);
+        auto o = s.opts(); CHECK(run(o, r) == L4D2UPD_OFFLINE && s.mock.hit(R + "/latest") <= 5);
+    }
+}
+static void t_url_policy() {
+    CHECK(url_allowed("https://github.com/a/b", false) && url_allowed("https://release-assets.githubusercontent.com/x?y=a@b", false));
+    CHECK(!url_allowed("http://github.com/a", false) && !url_allowed("https://evil.com/github.com", false));
+    CHECK(!url_allowed("https://notgithub.com/", false) && !url_allowed("https://github.com.evil.com/", false));
+    CHECK(!url_allowed("https://github.com:x@evil.com/", false) && !url_allowed("https://github.com\\@evil.com/", false) && !url_allowed("github.com", true));
+    // a redirect away from the allowed hosts is refused at the hop itself
+    Scenario s; s.mock.redirect("/r", "ftp://example.com/x");
+    HttpResult h = http_get_string(widen(s.mock.base() + "/r"), 2000, 1000, 0, true);
+    CHECK(!h.transport_ok && h.error.find("refusing") != std::string::npos);
+}
+// ---- moving an unpacked folder into place (the launcher's cache\\mod\\<hash>, exit 11) ----
+static void t_commit_dir() {
+    std::wstring d = join(tmp_base(), L"commit"), a = join(d, L"new.tmp"), b = join(d, L"final"), bad = join(d, L"bad.txt");
+    auto usable = [](const std::wstring &x) { return file_exists(join(x, L".complete")); };
+    auto fresh = [&] { remove_tree(d); mkdirs(a); write_file(join(a, L"f.dll"), "NEW", 3); write_file(join(a, L".complete"), "", 0); };
+    auto content = [&] { std::string c; read_file(join(b, L"f.dll"), c); return c; };
+    auto hold = [](const std::wstring &f) { return CreateFileW(f.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr); };
+    std::string err;
+    fresh(); CHECK(commit_dir(a, b, usable, 1000, err) && content() == "NEW");
+    // another program has a file in the new folder open for a moment: a plain MoveFileEx fails, this waits
+    fresh(); HANDLE h = hold(join(a, L"f.dll"));
+    CHECK(!MoveFileExW(a.c_str(), b.c_str(), 0));
+    { std::thread t([h] { Sleep(600); CloseHandle(h); }); CHECK(commit_dir(a, b, usable, 3000, err) && content() == "NEW"); t.join(); }
+    // ... and it gives up in time when the file stays open; nothing is lost
+    fresh(); h = hold(join(a, L"f.dll"));
+    ULONGLONG t0 = GetTickCount64();
+    CHECK(!commit_dir(a, b, usable, 500, err) && GetTickCount64() - t0 < 1500 && file_exists(join(a, L"f.dll")) && !err.empty());
+    CloseHandle(h);
+    // target exists, unfinished (no .complete): replaced
+    fresh(); mkdirs(b); write_file(join(b, L"f.dll"), "HALF", 4);
+    CHECK(commit_dir(a, b, usable, 1000, err) && content() == "NEW");
+    // target exists and is complete (another launcher was first): kept
+    fresh(); mkdirs(b); write_file(join(b, L"f.dll"), "FIRST", 5); write_file(join(b, L".complete"), "", 0);
+    CHECK(commit_dir(a, b, usable, 1000, err) && content() == "FIRST" && !dir_exists(a));
+    // target is a file
+    fresh(); write_file(b, "x", 1); CHECK(commit_dir(a, b, usable, 1000, err) && content() == "NEW");
+}
+
 int main() {
     struct T { const char *n; void (*f)(); } tests[] = {
         {"semver", t_semver}, {"hash/json/checksums", t_hash_json_checksums}, {"safe paths", t_safe_paths},
@@ -462,6 +636,8 @@ int main() {
         {"offline cases", t_offline_cases}, {"prerelease/url policy", t_prerelease_and_urls}, {"deferred", t_deferred},
         {"read-only fallback", t_readonly_fallback}, {"rollback", t_rollback}, {"malicious zip", t_malicious_zip},
         {"repack mode", t_repack}, {"replace in place", t_replace_inplace}, {"log + cleanup", t_log_and_cleanup},
+        {"legacy shared state", t_legacy_shared_state}, {"two installs", t_two_installs},
+        {"overlay per install", t_overlay_per_install}, {"web route", t_web_route}, {"url policy", t_url_policy}, {"commit dir", t_commit_dir},
     };
     int failedTests = 0;
     for (auto &t : tests) {

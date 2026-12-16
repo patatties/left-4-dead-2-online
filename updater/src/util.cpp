@@ -268,6 +268,43 @@ void remove_tree(const std::wstring &p) {
     }
     RemoveDirectoryW(p.c_str());
 }
+static bool transient(DWORD e) {
+    return e == ERROR_ACCESS_DENIED || e == ERROR_SHARING_VIOLATION || e == ERROR_LOCK_VIOLATION || e == ERROR_USER_MAPPED_FILE;
+}
+bool move_retry(const std::wstring &from, const std::wstring &to, DWORD flags, int max_ms) {
+    ULONGLONG end = GetTickCount64() + (max_ms > 0 ? max_ms : 0);
+    for (DWORD wait = 25;; wait = std::min<DWORD>(wait * 2, 200)) {
+        if (MoveFileExW(from.c_str(), to.c_str(), flags)) return true;
+        DWORD e = GetLastError();
+        if (!transient(e) || GetTickCount64() >= end) { SetLastError(e); return false; }
+        Sleep(wait);
+    }
+}
+bool commit_dir(const std::wstring &from, const std::wstring &dst, const std::function<bool(const std::wstring &)> &usable,
+                int max_ms, std::string &err) {
+    const ULONGLONG t0 = GetTickCount64(), end = t0 + (max_ms > 0 ? max_ms : 0);
+    DWORD e = 0;
+    err.clear();
+    for (DWORD wait = 25;; wait = std::min<DWORD>(wait * 2, 200)) {
+        if (dir_exists(dst)) {
+            if (usable(dst)) { remove_tree(from); return true; }
+            remove_tree(dst);
+        } else if (file_exists(dst)) {
+            SetFileAttributesW(dst.c_str(), FILE_ATTRIBUTE_NORMAL);
+            DeleteFileW(dst.c_str());
+        }
+        if (MoveFileExW(from.c_str(), dst.c_str(), 0)) {
+            if (e) err = "moved after " + std::to_string(GetTickCount64() - t0) + " ms, held at first: error " + std::to_string(e);
+            return true;
+        }
+        e = GetLastError();
+        bool again = transient(e) || e == ERROR_ALREADY_EXISTS || e == ERROR_FILE_EXISTS || e == ERROR_DIR_NOT_EMPTY;
+        if (!again || GetTickCount64() >= end) break;
+        Sleep(wait);
+    }
+    err = "error " + std::to_string(e) + (dir_exists(dst) ? ", the target folder exists and cannot be removed" : "");
+    return false;
+}
 std::wstring documents_dir() {
     PWSTR path = nullptr;
     std::wstring r;

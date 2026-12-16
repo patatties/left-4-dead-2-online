@@ -67,7 +67,8 @@ typedef struct L4d2UpdRepackOps {
      * buffer). With replace_stub it lets the updater pick up a new stub asset. */
     int (*get_stub_sha256)(void *user, char *hex65);
 
-    /* Optional. Replace the stub with the verified exe at path (same rules as above). */
+    /* Optional. Replace the stub with the verified exe at path (same rules as above).
+     * Called after replace_mod_part succeeded; the stub was downloaded and verified before it. */
     int (*replace_stub)(void *user, const wchar_t *stub_exe_path, const wchar_t *new_version);
 } L4d2UpdRepackOps;
 
@@ -86,7 +87,8 @@ typedef struct L4d2UpdOptions {
     const wchar_t *repo;            /* default "patatties/left-4-dead-2-online" */
     const wchar_t *api_base;        /* default "https://api.github.com" */
     const wchar_t *data_dir;        /* default <Documents>\My Games\Left 4 Dead 2 (SHGetKnownFolderPath) */
-    int timeout_ms;                 /* release query timeout; 0 = 3000 */
+    const wchar_t *web_base;        /* default "https://github.com", or api_base when that is overridden */
+    int timeout_ms;                 /* release query timeout (both routes together); 0 = 3000 */
     int allow_http;                 /* tests only: allow http:// api_base and download urls */
 } L4d2UpdOptions;
 
@@ -104,8 +106,9 @@ typedef struct L4d2UpdReport {
 /* The entry point. Returns report->status. Never throws. options/report must be non-NULL. */
 int l4d2upd_run(const L4d2UpdOptions *options, L4d2UpdReport *report);
 
-/* Update logic only for the cache-fallback case on later starts: if an overlay from a
- * previous run is newer than current_version, copy its path to buf and return 1, else 0. */
+/* Update logic only for the cache-fallback case on later starts: if a previous run of THIS install
+ * (same exe, same place) put a newer mod in the cache, copy its path to buf and return 1, else 0.
+ * Repack mode compares with repack->get_mod_version, mod mode with current_version. */
 int l4d2upd_active_overlay(const L4d2UpdOptions *options, wchar_t *buf, size_t cap);
 
 /* True when "--no-update" / "-noupdate" / "--defer-updates" is present in the command line,

@@ -7,6 +7,7 @@
 #endif
 #include <windows.h>
 #include <cstdint>
+#include <functional>
 #include <map>
 #include <string>
 #include <vector>
@@ -74,10 +75,16 @@ struct HttpResult {
     bool timed_out = false;
     std::string error;
     std::string body; // for get_string
+    std::string location;            // Location header of a redirect that was not followed (absolute url)
+    int ratelimit_remaining = -1;    // X-RateLimit-Remaining, -1 = header absent
+    long long ratelimit_reset = 0;   // X-RateLimit-Reset (unix time), 0 = header absent
 };
+// https to github.com / *.github.com / *.githubusercontent.com only (allow_http: any http(s) url, tests only).
+// Checked for every hop of a redirect as well.
+bool url_allowed(const std::string &url, bool allow_http);
 // hard_deadline_ms > 0: the whole request is abandoned after that (worker thread), even if DNS hangs.
 HttpResult http_get_string(const std::wstring &url, int timeout_ms, size_t max_bytes, int hard_deadline_ms,
-                           bool allow_http);
+                           bool allow_http, bool follow_redirects = true);
 HttpResult http_get_file(const std::wstring &url, const std::wstring &destFile, int timeout_ms,
                          uint64_t max_bytes, bool allow_http);
 
@@ -91,6 +98,14 @@ void remove_tree(const std::wstring &p);
 std::wstring join(const std::wstring &a, const std::wstring &b);
 std::wstring parent_dir(const std::wstring &p);
 std::wstring documents_dir(); // SHGetKnownFolderPath(FOLDERID_Documents)
+// MoveFileExW that tries again for at most max_ms while the source or target is briefly held open by another
+// program (virus scanner, folder sync, search index): those show up as access denied / sharing violation.
+bool move_retry(const std::wstring &from, const std::wstring &to, DWORD flags, int max_ms = 1500);
+// Renames a freshly unpacked folder to its final name, at most max_ms. If dst already exists it is kept when
+// usable(dst) says so (another process was first) and replaced otherwise (left half-finished earlier).
+// True: dst is usable now (err tells when it had to wait). False: from is still in place, err says why.
+bool commit_dir(const std::wstring &from, const std::wstring &dst, const std::function<bool(const std::wstring &)> &usable,
+                int max_ms, std::string &err);
 
 void log_open(const std::wstring &logDir);
 void log_close();
