@@ -147,7 +147,7 @@ if (Test-Path "$root\saves\screenshots") { Get-ChildItem "$root\saves\screenshot
 [IO.File]::WriteAllText($cmdCfg, "")
 Get-ChildItem -Recurse -File -Force $root -ErrorAction SilentlyContinue | Where-Object { $_.FullName -notmatch '\\cache\\(mod|dxvk)\\' } |
   ForEach-Object { "$($_.FullName.Substring($root.Length))|$($_.Length)" } | Set-Content "$Out\state-files.txt"
-$regDiff = Compare-Object (Get-Content "$Out\reg-before.reg" -ErrorAction SilentlyContinue) (Get-Content "$Out\reg-after.reg" -ErrorAction SilentlyContinue)
+$regDiff = Compare-Object @(Get-Content "$Out\reg-before.reg" -ErrorAction SilentlyContinue | Where-Object { $_ }) @(Get-Content "$Out\reg-after.reg" -ErrorAction SilentlyContinue | Where-Object { $_ })
 $regDiff | ForEach-Object { "$($_.SideIndicator) $($_.InputObject)" } | Set-Content "$Out\reg-diff.txt"
 Write-Host "Registry HKCU\Software\Valve\Source changes: $(@($regDiff).Count)  (reg-diff.txt)"
 if (Test-Path "$root\logs\console.log") { Copy-Item "$root\logs\console.log" $Out -Force }

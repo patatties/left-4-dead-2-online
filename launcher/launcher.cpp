@@ -1013,7 +1013,7 @@ static bool ReadFromVpk(const std::wstring& vpkRel, const std::string& wantLower
                 if (name.empty()) break;
                 size_t meta = p;
                 if (p + 18 > end) return false;
-                unsigned preload = b16(p + 6), arch = b16(p + 8), off = b32(p + 10), len = b32(p + 14);
+                unsigned preload = b16(p + 4), arch = b16(p + 6), off = b32(p + 8), len = b32(p + 12);
                 p += 18;
                 std::string full = (path == " " ? "" : path + "/") + (name == " " ? "" : name) + (ext == " " ? "" : "." + ext);
                 for (auto& c : full) c = (char)tolower((unsigned char)c);

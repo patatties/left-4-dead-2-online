@@ -1214,6 +1214,7 @@ BOOL APIENTRY DllMain(HMODULE h, DWORD reason, LPVOID) {
     Log(L"cmdline: %s", GetCommandLineW());
     {
         std::wstring vfsExe = EnvDir(L4D2MOD_ENV_VFSEXE);
+        while (!vfsExe.empty() && vfsExe.back() == L'\\') vfsExe.pop_back();   // it is a file path, not a folder
         if (!vfsExe.empty()) {
             Log(L"vfs exe: %s", vfsExe.c_str());
             if (l4d2vfs::VfsInit(g.steamdir, vfsExe, g.overlay))
