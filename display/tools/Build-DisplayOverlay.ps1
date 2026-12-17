@@ -25,6 +25,9 @@
 .PARAMETER Release   Release build: label is "mod v<ModVersion>" without "+hash".
 .PARAMETER HudSafeZone  Also put a scripts/hudlayout.res in the VPK that keeps the HUD inside a centred
              16:9 zone (for screens wider than 16:9; the launcher decides, see launcher.ini hud_safe_zone).
+.PARAMETER MainMenuFile  Vanilla mainmenu.res already read from the repack .bins (VFS repack mode; the game
+             root is then a temp loader folder without VPKs). Used instead of reading the VPKs.
+.PARAMETER HudLayoutFile  Vanilla hudlayout.res already read from the repack .bins (VFS repack mode).
 #>
 param(
   [Parameter(Mandatory)][string]$Vanilla,
@@ -32,7 +35,9 @@ param(
   [string]$ModVersion,
   [string]$Hash,
   [switch]$Release,
-  [switch]$HudSafeZone
+  [switch]$HudSafeZone,
+  [string]$MainMenuFile,
+  [string]$HudLayoutFile
 )
 $ErrorActionPreference = 'Stop'
 $here = Split-Path -Parent $MyInvocation.MyCommand.Path
@@ -40,7 +45,7 @@ $display = Split-Path -Parent $here
 $repo = Split-Path -Parent $display
 $Vanilla = $Vanilla.TrimEnd('\','/')
 
-if (-not (Test-Path "$Vanilla\left4dead2\pak01_dir.vpk")) { Write-Error "Vanilla not found at $Vanilla"; exit 1 }
+if (-not (Test-Path "$Vanilla\left4dead2\pak01_dir.vpk") -and -not $MainMenuFile -and -not $HudLayoutFile) { Write-Error "Vanilla not found at $Vanilla"; exit 1 }
 
 if (-not $ModVersion) {
   $ModVersion = '0.1.0-dev'
@@ -139,6 +144,13 @@ $latin1 = [Text.Encoding]::GetEncoding(28591)   # byte-transparent for the .res 
 # Engine search order for vanilla (first hit wins), as in the shipped gameinfo.txt.
 $order = 'update','left4dead2_dlc3','left4dead2_dlc2','left4dead2_dlc1','left4dead2'
 function Read-Vanilla($want) {
+  # VFS repack: the launcher read this file from the .bins and wrote it to a temp file.
+  if ($want -eq 'resource/ui/l4d360ui/mainmenu.res' -and $MainMenuFile -and (Test-Path -LiteralPath $MainMenuFile)) {
+    return ,[IO.File]::ReadAllBytes($MainMenuFile)
+  }
+  if ($want -eq 'scripts/hudlayout.res' -and $HudLayoutFile -and (Test-Path -LiteralPath $HudLayoutFile)) {
+    return ,[IO.File]::ReadAllBytes($HudLayoutFile)
+  }
   foreach ($d in $order) {
     $loose = Join-Path $Vanilla "$d\$($want -replace '/','\')"
     if (Test-Path $loose) { return ,[IO.File]::ReadAllBytes($loose) }

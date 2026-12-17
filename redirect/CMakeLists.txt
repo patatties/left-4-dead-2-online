@@ -1,6 +1,6 @@
-add_library(redirect SHARED redirect.cpp)
+add_library(redirect SHARED redirect.cpp vfs.cpp)
 set_target_properties(redirect PROPERTIES OUTPUT_NAME l4d2mod_redirect)
-target_link_libraries(redirect PRIVATE kernel32 user32 advapi32)
+target_link_libraries(redirect PRIVATE kernel32 user32 advapi32 bcrypt)
 
 # Test-only fake game (never shipped): exercises the redirect rules without starting L4D2.
 add_executable(fakegame tests/fakegame.cpp)

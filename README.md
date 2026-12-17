@@ -32,7 +32,7 @@ The Steam client must be running with an account that owns Left 4 Dead 2; the la
 |---|---|
 | `--no-update` | skip the update check for this start |
 | `--update-only` | run the update check (and install an update), then exit without starting the game |
-| `--verify-vanilla` | packed builds only: re-check every unpacked game file in `cache\vanilla\` and repair damaged ones |
+| `--verify-vanilla` | packed builds only: re-check every game file (`cache\vanilla\` in old unpacked packs) or every `.bin` file's SHA-256 (VFS packs) and repair / report damaged ones |
 | `--dry-run` | resolve everything and log the game command line, do not start |
 | `--window=...`, `--renderer=...` | override `launcher.ini` for this start |
 | `--lan`, `--lan=0` | override `lan` in `launcher.ini` for this start |
@@ -47,4 +47,6 @@ The game always runs with `-insecure` (no VAC). What that means:
 - Steam must be running: Left 4 Dead 2 needs it for the licence, also for LAN games.
 - Server-side files of a game you host (`banned_user.cfg`, `banned_ip.cfg`, `listenserver.cfg`, `server.cfg`) live in `config\cfg\`, server logs (`log on`) in `logs\game\`, the server browser's favourites and history in `config\platform\serverbrowser.vdf`. Maps and other content downloaded from servers go to `cache\game\left4dead2\`.
 
-The launcher also accepts a game folder packed next to it (`<name>.bin`, `<name>.bin.001`, ...). That format exists only for private, local builds; such packs are never published here. It is unpacked once to `Documents\My Games\Left 4 Dead 2\cache\vanilla\` and reused on later starts.
+The launcher also accepts a game folder packed next to it (`<name>.bin`, `<name>.bin.001`, ...). That format exists only for private, local builds; such packs are never published here.
+
+In a repack (container v2, format 2) the vanilla files are **not unpacked**: the `.bin` files hold them raw (each file wholly inside one `.bin` part) and the redirect DLL's VFS serves every file of the game root straight from the `.bin` files (`CreateFile`, `ReadFile`, `SetFilePointer`, `GetFileSize`, `GetFileInformationByHandle`, `CreateFileMapping`/`MapViewOfFile`, `GetFileAttributes`, `FindFirstFile`/`FindNextFile`, ...). The launcher extracts only the small loader subset (about 125 MB: `left4dead2.exe`, `bin\`, `left4dead2\bin\`) to `%TEMP%\Left 4 Dead 2`; that folder is removed when the game exits (and on the next start after a crash). Nothing of the vanilla game is cached in `My Games`; only state, logs, saves and the mod package live there. Older packs in the previous format (files may span `.bin` parts) still unpack once to `cache\vanilla\`.

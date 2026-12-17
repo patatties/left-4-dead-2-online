@@ -33,6 +33,7 @@
 #include <thread>
 #include <mutex>
 #include <algorithm>
+#include <unordered_map>
 #include "../redirect/l4d2mod_shared.h"
 #include "../updater/include/l4d2_updater.h"
 #include "../updater/src/internal.h"   // upd::zip_extract, upd::json_parse
@@ -156,6 +157,14 @@ static std::wstring Parent(const std::wstring& p) { size_t c = p.find_last_of(L"
 static std::wstring Leaf(const std::wstring& p) { size_t c = p.find_last_of(L"\\/"); return c == std::wstring::npos ? p : p.substr(c + 1); }
 static std::wstring Slash(std::wstring p) { if (!p.empty() && p.back() != L'\\') p += L'\\'; return p; }
 static std::wstring NoSlash(std::wstring p) { while (p.size() > 3 && (p.back() == L'\\' || p.back() == L'/')) p.pop_back(); return p; }
+static bool StartsWithI(const std::wstring& s, const wchar_t* prefix) {
+    size_t n = wcslen(prefix);
+    return s.size() >= n && CompareStringOrdinal(s.c_str(), (int)n, prefix, (int)n, TRUE) == CSTR_EQUAL;
+}
+static bool g_vfsMode = false;              // repack: vanilla files are read from the .bins by the VFS in the redirect DLL
+static std::wstring g_loaderDir;            // temp folder with the loader subset (removed when the game exits)
+static std::unordered_map<std::wstring, size_t> g_vanMap;   // lowercase relative path -> index in V.entries
+static std::wstring LowerW(std::wstring s) { for (auto& c : s) c = towlower(c); return s; }
 static std::wstring Full(const std::wstring& p) {
     wchar_t buf[2048]; DWORD n = GetFullPathNameW(p.c_str(), 2048, buf, nullptr);
     return (n && n < 2048) ? NoSlash(buf) : p;
@@ -765,12 +774,13 @@ static bool RunUpdater() {
 // cache\vanilla\<buildid>\ and reuse it on later starts. Reuse = every file's size and mtime match the
 // index (a stat per file, no hashing). Missing or changed files are unpacked again (per file); every
 // unpacked file is checked against its SHA-256 while it is written. --verify-vanilla re-hashes the cache.
-struct VanillaPart { std::wstring path; unsigned long long size = 0; };
+struct VanillaPart { std::wstring path; unsigned long long size = 0; std::string sha; };
 struct VanillaEntry { unsigned long long size = 0, offset = 0, mtime = 0; std::string sha; std::wstring rel; };
 struct Vanilla {
     std::string container, indexSha;
     std::wstring buildid, dir;
-    unsigned long long partSize = 0, indexOffset = 0, indexSize = 0, files = 0, bytes = 0;
+    unsigned long long partSize = 0, indexOffset = 0, indexSize = 0, files = 0, bytes = 0, format = 0;
+    bool singlePart = false;     // every file wholly inside one .bin part (needed for the VFS / direct mapping)
     std::vector<VanillaPart> parts;
     std::vector<VanillaEntry> entries;
 } V;
@@ -794,11 +804,12 @@ static bool ParseVanillaRef(std::wstring& err) {
     if (!upd::json_parse(C.vref, j) || j.type != upd::Json::Obj) { err = L"vanilla reference is not valid JSON"; return false; }
     auto num = [&](const char* k) -> unsigned long long { const upd::Json* v = j.get(k); return v && v->type == upd::Json::Num ? (unsigned long long)v->num : 0; };
     auto str = [&](const char* k) -> std::string { const upd::Json* v = j.get(k); return v ? v->as_string() : std::string(); };
-    if (num("format") != 1) { err = L"unknown vanilla reference format"; return false; }
+    unsigned long long fmt = num("format");
+    if (fmt != 1 && fmt != 2) { err = L"unknown vanilla reference format"; return false; }
+    V.format = fmt;
     V.container = str("container"); V.indexSha = upd::lower(str("index_sha256"));
     V.buildid = FromUtf8(str("buildid"));
-    V.partSize = num("part_size"); V.indexOffset = num("index_offset"); V.indexSize = num("index_size");
-    V.files = num("files"); V.bytes = num("bytes");
+    V.partSize = num("part_size"); V.indexOffset = num("index_offset"); V.indexSize = num("index_size"); V.files = num("files"); V.bytes = num("bytes");
     const upd::Json* parts = j.get("parts");
     if (V.container.size() != 32 || V.indexSha.size() != 64 || !V.partSize || !parts || parts->type != upd::Json::Arr || parts->arr.empty()) {
         err = L"vanilla reference is incomplete"; return false;
@@ -807,7 +818,12 @@ static bool ParseVanillaRef(std::wstring& err) {
     for (size_t i = 0; i < parts->arr.size(); ++i) {
         const upd::Json* s = parts->arr[i].get("size");
         VanillaPart p; p.path = BinName(i); p.size = s && s->type == upd::Json::Num ? (unsigned long long)s->num : 0;
-        if (!p.size || p.size > V.partSize || (i + 1 < parts->arr.size() && p.size != V.partSize)) { err = L"vanilla reference has bad part sizes"; return false; }
+        if (!p.size || p.size > V.partSize) { err = L"vanilla reference has bad part sizes"; return false; }
+        if (fmt == 2) {
+            const upd::Json* sh = parts->arr[i].get("sha256");
+            p.sha = sh ? upd::lower(sh->as_string()) : std::string();
+            if (p.sha.size() != 64) { err = L"vanilla reference has no part checksums"; return false; }
+        }
         total += p.size;
         V.parts.push_back(p);
     }
@@ -826,6 +842,7 @@ static std::string ContainerHex(const unsigned char* p) {
 // Cheap check on every start: all .bin files present, right size, right header (container id, index).
 static bool CheckBinParts() {
     std::wstring exeName = Leaf(P.self);
+    unsigned long long cum = 0;
     for (size_t i = 0; i < V.parts.size(); ++i) {
         const VanillaPart& p = V.parts[i];
         std::wstring name = Leaf(p.path);
@@ -841,7 +858,7 @@ static bool CheckBinParts() {
         if (f != INVALID_HANDLE_VALUE) CloseHandle(f);
         bool ok = read && memcmp(h.magic, L4D2MOD_BIN_MAGIC, 16) == 0 && ContainerHex(h.container) == V.container &&
                   h.partIndex == i && h.partCount == V.parts.size() && h.dataSize == p.size &&
-                  h.streamOffset == i * V.partSize && sz == sizeof(h) + p.size;
+                  h.streamOffset == cum && sz == sizeof(h) + p.size;
         if (!ok) {
             Log(L"bin check: %s size %llu (expected %llu), header %s", name.c_str(), sz, sizeof(h) + p.size,
                 read ? FromUtf8(ContainerHex(h.container)).c_str() : L"unreadable");
@@ -849,6 +866,7 @@ static bool CheckBinParts() {
                         L"Use the .exe and the .bin files of the same repack build together:\n%s",
                         name.c_str(), exeName.c_str(), BinList().c_str()), false;
         }
+        cum += p.size;
     }
     Log(L"vanilla part: %zu .bin file(s) match (container %S, build %s, %llu files, %llu bytes)",
         V.parts.size(), V.container.c_str(), V.buildid.c_str(), V.files, V.bytes);
@@ -913,6 +931,274 @@ static bool LoadVanillaIndex() {
         V.entries.push_back(std::move(e));
     }
     if (V.entries.size() != V.files) return Fail(EXIT_SETUP, L"Game data index is incomplete."), false;
+    // VFS compatibility: every file must lie wholly inside one .bin part (direct read / zero-copy mapping).
+    V.singlePart = true;
+    g_vanMap.clear();
+    g_vanMap.reserve(V.entries.size());
+    for (size_t i = 0; i < V.entries.size(); ++i) {
+        const VanillaEntry& e = V.entries[i];
+        g_vanMap[LowerW(e.rel)] = i;
+        unsigned long long cum = 0;
+        bool fits = false;
+        for (const auto& p : V.parts) {
+            if (e.offset >= cum && e.offset + e.size <= cum + p.size) { fits = true; break; }
+            cum += p.size;
+        }
+        if (!fits) V.singlePart = false;
+    }
+    Log(L"vanilla index: %zu files, format %llu, %s", V.entries.size(), V.format,
+        V.singlePart ? L"every file inside one .bin part (VFS capable)" : L"files span .bin parts (legacy unpack only)");
+    return true;
+}
+
+// ---------------------------------------------------------------- VFS helpers (repack v3, AGENTS.md 7.1)
+// The .bins hold all vanilla files raw, each wholly inside one part, followed by the text index.
+// The launcher extracts only the loader subset (left4dead2.exe, bin\, left4dead2\bin\) into
+// %TEMP%\Left 4 Dead 2; the redirect DLL's VFS serves every other file of the game root from the .bins.
+static const VanillaEntry* FindVanillaEntry(const std::wstring& rel) {
+    auto it = g_vanMap.find(LowerW(rel));
+    return it == g_vanMap.end() ? nullptr : &V.entries[it->second];
+}
+
+// Reads n bytes of an archived file (used for the display-overlay source files).
+static bool ReadVanillaRange(const std::wstring& rel, unsigned long long off, void* buf, size_t n) {
+    const VanillaEntry* e = FindVanillaEntry(rel);
+    if (!e || off + n > e->size) return false;
+    PartReader r;
+    if (!r.Open()) return false;
+    return r.Read(e->offset + off, buf, n);
+}
+static bool ReadVanillaFileAll(const std::wstring& rel, std::string& out) {
+    const VanillaEntry* e = FindVanillaEntry(rel);
+    if (!e) return false;
+    out.resize((size_t)e->size);
+    return e->size == 0 || ReadVanillaRange(rel, 0, &out[0], out.size());
+}
+
+// Minimal VPK (v1/v2) directory reader: returns one file's bytes from a VPK inside the archive.
+// Same layout/order rules as display\tools\Build-DisplayOverlay.ps1 (L4dVpk.Read).
+static bool ReadFromVpk(const std::wstring& vpkRel, const std::string& wantLower, std::string& out) {
+    std::string dir;
+    if (!ReadVanillaFileAll(vpkRel, dir) || dir.size() < 12) return false;
+    auto b16 = [&](size_t o) -> unsigned { return dir[o] | ((unsigned)(unsigned char)dir[o + 1] << 8); };
+    auto b32 = [&](size_t o) -> unsigned {
+        return (unsigned)(unsigned char)dir[o] | ((unsigned)(unsigned char)dir[o + 1] << 8) |
+               ((unsigned)(unsigned char)dir[o + 2] << 16) | ((unsigned)(unsigned char)dir[o + 3] << 24);
+    };
+    if (b32(0) != 0x55AA1234u) return false;
+    unsigned ver = b32(4), tree = b32(8);
+    if (ver == 1) {} else if (ver == 2) {} else return false;
+    size_t hdr = ver == 2 ? 28 : 12;
+    if (hdr + (size_t)tree > dir.size()) return false;
+    size_t p = hdr, end = hdr + tree;
+    auto readZ = [&](std::string& s) -> bool {
+        s.clear();
+        while (p < end && dir[p]) s += dir[p++];
+        if (p >= end) return false;
+        ++p;
+        return true;
+    };
+    std::string ext;
+    while (readZ(ext)) {
+        if (ext.empty()) break;
+        std::string path;
+        while (readZ(path)) {
+            if (path.empty()) break;
+            std::string name;
+            while (readZ(name)) {
+                if (name.empty()) break;
+                size_t meta = p;
+                if (p + 18 > end) return false;
+                unsigned preload = b16(p + 6), arch = b16(p + 8), off = b32(p + 10), len = b32(p + 14);
+                p += 18;
+                std::string full = (path == " " ? "" : path + "/") + (name == " " ? "" : name) + (ext == " " ? "" : "." + ext);
+                for (auto& c : full) c = (char)tolower((unsigned char)c);
+                if (full == wantLower) {
+                    out.clear();
+                    if (preload) {
+                        if (p + preload > end) return false;
+                        out.append(dir.data() + p, preload);
+                    }
+                    if (len) {
+                        std::wstring srcRel;
+                        unsigned long long dataOff;
+                        if (arch == 0x7FFF) { srcRel = vpkRel; dataOff = hdr + (unsigned long long)tree + off; }
+                        else {
+                            size_t dp = vpkRel.rfind(L"_dir.vpk");
+                            if (dp == std::wstring::npos) return false;
+                            wchar_t sfx[16]; _snwprintf_s(sfx, _TRUNCATE, L"_%03u.vpk", arch);
+                            srcRel = vpkRel.substr(0, dp) + sfx;
+                            dataOff = off;
+                        }
+                        size_t old = out.size();
+                        out.resize(old + len);
+                        if (!ReadVanillaRange(srcRel, dataOff, &out[old], len)) return false;
+                    }
+                    return true;
+                }
+                p = meta + 18 + preload;
+            }
+        }
+    }
+    return false;
+}
+
+// A vanilla file the display-overlay script needs: loose first, then pak01_dir.vpk, in engine order.
+static bool ReadVanillaOverlayFile(const char* wantLower, std::string& out) {
+    static const wchar_t* dirs[] = { L"update", L"left4dead2_dlc3", L"left4dead2_dlc2", L"left4dead2_dlc1", L"left4dead2" };
+    std::wstring relW;
+    for (const char* c = wantLower; *c; ++c) relW += (*c == '/') ? L'\\' : (wchar_t)(unsigned char)*c;
+    std::string want = wantLower;
+    for (auto& c : want) c = (char)tolower((unsigned char)c);
+    for (auto d : dirs) {
+        std::wstring loose = std::wstring(d) + L"\\" + relW;
+        if (FindVanillaEntry(loose)) return ReadVanillaFileAll(loose, out);
+        std::wstring vpk = std::wstring(d) + L"\\pak01_dir.vpk";
+        if (FindVanillaEntry(vpk) && ReadFromVpk(vpk, want, out)) return true;
+    }
+    return false;
+}
+
+// True for the files Windows/the engine loader needs on disk before the hooks are active:
+// left4dead2.exe, the top-level files of bin\ (engine and game DLLs) and of left4dead2\bin\.
+static bool IsLoaderFile(const std::wstring& rel) {
+    if (EqI(rel, L"left4dead2.exe")) return true;
+    auto topLevel = [&](const wchar_t* prefix) {
+        const wchar_t* rest = rel.c_str() + wcslen(prefix);
+        return rel.size() > wcslen(prefix) && StartsWithI(rel, prefix) && wcschr(rest, L'\\') == nullptr;
+    };
+    if (topLevel(L"bin\\")) return true;
+    if (topLevel(L"left4dead2\\bin\\")) return true;
+    return false;
+}
+
+static bool ExtractLoaderFiles(const std::wstring& dir) {
+    PartReader r;
+    if (!r.Open()) return Fail(EXIT_SETUP, L"The game data files (.bin) cannot be opened."), false;
+    DWORD t0 = GetTickCount();
+    size_t count = 0;
+    unsigned long long bytes = 0;
+    for (const auto& e : V.entries) {
+        if (!IsLoaderFile(e.rel)) continue;
+        std::string buf(e.size, '\0');
+        if (e.size && !r.Read(e.offset, &buf[0], buf.size()))
+            return Fail(EXIT_SETUP, L"Cannot read %s from the game data files.", e.rel.c_str()), false;
+        unsigned char h[32];
+        if (!Sha256(buf.data(), buf.size(), h) || upd::lower(ToUtf8(Hex(h, 32))) != e.sha) {
+            Log(L"loader check: checksum of %s differs", e.rel.c_str());
+            return Fail(EXIT_SETUP, L"The game data in the .bin files is damaged (checksum of %s differs).\n\n"
+                        L"Get a fresh copy of the repack (.exe and .bin files).", e.rel.c_str()), false;
+        }
+        std::wstring path = dir + L"\\" + e.rel;
+        MakeDirs(Parent(path));
+        if (!WriteAll(path, buf.data(), buf.size()))
+            return Fail(EXIT_SETUP, L"Cannot write %s (error %lu).", path.c_str(), GetLastError()), false;
+        count++; bytes += e.size;
+    }
+    Log(L"loader files extracted to %s: %zu files, %llu bytes in %lu ms (everything else stays in the .bins via VFS)",
+        dir.c_str(), count, bytes, GetTickCount() - t0);
+    return true;
+}
+
+static bool HashFileSha256(const std::wstring& path, std::string& outHex) {
+    HANDLE f = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
+    if (f == INVALID_HANDLE_VALUE) return false;
+    BCRYPT_ALG_HANDLE alg = nullptr; BCRYPT_HASH_HANDLE hh = nullptr; bool ok = false;
+    std::vector<char> buf(4 << 20);
+    if (BCryptOpenAlgorithmProvider(&alg, BCRYPT_SHA256_ALGORITHM, nullptr, 0) == 0 &&
+        BCryptCreateHash(alg, &hh, nullptr, 0, nullptr, 0, 0) == 0) {
+        ok = true;
+        for (;;) {
+            DWORD got = 0;
+            if (!ReadFile(f, buf.data(), (DWORD)buf.size(), &got, nullptr)) { ok = false; break; }
+            if (!got) break;
+            if (BCryptHashData(hh, (PUCHAR)buf.data(), got, 0) != 0) { ok = false; break; }
+        }
+        if (ok) {
+            unsigned char h[32];
+            ok = BCryptFinishHash(hh, h, 32, 0) == 0;
+            if (ok) outHex = upd::lower(ToUtf8(Hex(h, 32)));
+        }
+        BCryptDestroyHash(hh);
+    }
+    if (alg) BCryptCloseAlgorithmProvider(alg, 0);
+    CloseHandle(f);
+    return ok;
+}
+
+// --verify-vanilla (VFS mode): re-hash every .bin file against the reference and the index.
+static bool VerifyVfs() {
+    DWORD t0 = GetTickCount();
+    for (const auto& p : V.parts) {
+        std::string h;
+        if (!HashFileSha256(p.path, h) || h != p.sha)
+            return Fail(EXIT_SETUP, L"The game data file %s is damaged (SHA-256 differs from the reference).\n\n"
+                        L"Get a fresh copy of the repack (.exe and .bin files).", Leaf(p.path).c_str()), false;
+    }
+    Log(L"--verify-vanilla: %zu .bin file(s) match their SHA-256 and the index (%llu files) in %.1f s",
+        V.parts.size(), V.entries.size(), (GetTickCount() - t0) / 1000.0);
+    return true;
+}
+
+static bool DllHasFeature(const std::wstring& dll, const char* marker) {
+    std::string d;
+    return ReadAll(dll, d) && d.find(marker) != std::string::npos;
+}
+
+// VFS mode is possible when the container is format 2, every file lies inside one .bin part and
+// the mod's redirect DLL has the VFS layer (older repacks keep the unpack-to-cache path).
+static bool VfsEligible() {
+    if (C.version != 2 || V.format < 2 || !V.singlePart) return false;
+    return DllHasFeature(P.redirectDll, L4D2MOD_REDIRECT_FEATURES_VFS);
+}
+
+static std::wstring TempLoaderDir() {
+    wchar_t tmp[MAX_PATH + 1];
+    DWORD n = GetTempPathW(MAX_PATH + 1, tmp);
+    if (!n) return L"";
+    return Full(std::wstring(tmp) + L"Left 4 Dead 2");
+}
+
+static void CleanupLoader() {
+    if (g_loaderDir.empty()) return;
+    std::wstring dir = g_loaderDir;
+    g_loaderDir.clear();
+    DWORD t0 = GetTickCount();
+    bool ok = RemoveTree(dir);
+    if (ok) Log(L"temporary loader folder removed: %s (%lu ms)", dir.c_str(), GetTickCount() - t0);
+    else Log(L"note: temporary loader folder %s could not be removed completely (removed on the next start)", dir.c_str());
+}
+
+static bool SetupVfsLoader() {
+    std::wstring dir = TempLoaderDir();
+    if (dir.empty()) return Fail(EXIT_SETUP, L"The TEMP folder could not be resolved."), false;
+    if (ProcessRunning(L"left4dead2.exe", 0))
+        return Fail(EXIT_REFUSED, L"left4dead2.exe is already running. Close it first."), false;
+    if (DirExists(dir)) {
+        if (opt.dryRun) Log(L"vfs: stale loader folder %s would be removed", dir.c_str());
+        else { Log(L"vfs: removing stale loader folder %s (earlier start)", dir.c_str()); RemoveTree(dir); }
+    }
+    // Older repack builds unpacked 15 GB into cache\vanilla; VFS needs no such cache.
+    std::wstring oldCache = P.cache + L"vanilla";
+    if (DirExists(oldCache)) {
+        if (opt.dryRun) Log(L"vfs: old vanilla cache %s would be removed", oldCache.c_str());
+        else {
+            DWORD t0 = GetTickCount();
+            if (RemoveTree(oldCache)) Log(L"vfs: removed old vanilla cache %s (%.1f GB no longer unpacked)", oldCache.c_str(), V.bytes / 1e9);
+            else Log(L"note: old vanilla cache %s could not be removed completely", oldCache.c_str());
+            (void)t0;
+        }
+    }
+    P.steamDir = dir;
+    if (opt.dryRun) {
+        Log(L"vfs: loader files would be extracted to %s; all other vanilla files are read from the .bin files", dir.c_str());
+        return true;
+    }
+    if (!MakeDirs(dir)) return Fail(EXIT_SETUP, L"Cannot create %s.", dir.c_str()), false;
+    g_loaderDir = dir;
+    if (!ExtractLoaderFiles(dir)) return false;
+    if (!FileExists(dir + L"\\left4dead2.exe")) return Fail(EXIT_SETUP, L"left4dead2.exe is missing from the game data."), false;
+    Log(L"game root: %s (VFS repack, buildid %s)", dir.c_str(), V.buildid.c_str());
     return true;
 }
 
@@ -1088,6 +1374,7 @@ static bool PrepareVanilla() {
     if (!CheckBinParts()) return false;
     if (!LoadVanillaIndex()) return false;
     g_vanillaPrepMs = GetTickCount() - t0;
+    Log(L"vanilla reference format %llu, %zu .bin file(s), index checked in %lu ms", V.format, V.parts.size(), g_vanillaPrepMs);
     return true;
 }
 
@@ -1227,9 +1514,11 @@ static std::vector<std::string> VdfValues(const std::string& text, const char* k
 
 static bool FindSteamInstall() {
     if (C.version == 2) {
-        // Repack with vanilla part: the game root is the unpacked copy in the cache (EnsureVanilla).
+        // Repack with vanilla part: the game root is the unpacked copy (legacy) or the temp loader
+        // folder whose remaining files are served from the .bins by the VFS.
         P.gameExe = opt.target.empty() ? P.steamDir + L"\\left4dead2.exe" : Full(opt.target);
-        Log(L"game root: %s (repack vanilla part, buildid %s)", P.steamDir.c_str(), V.buildid.c_str());
+        Log(L"game root: %s (%s, buildid %s)", P.steamDir.c_str(),
+            g_vfsMode ? L"repack VFS, no unpacking" : L"repack vanilla part", V.buildid.c_str());
         if (V.buildid != kExpectedBuild) Log(L"note: buildid differs from the tested build %s", kExpectedBuild);
         if (!FileExists(P.gameExe)) return Fail(EXIT_SETUP, L"%s not found.", P.gameExe.c_str()), false;
         return true;
@@ -1344,13 +1633,35 @@ static bool BuildGameDir() {
         if (!v.empty() && v != modVer && v.find_first_not_of(L"0123456789.-abcdefghijklmnopqrstuvwxyz") == std::wstring::npos) { modVer = v; release = true; }
     }
     if (FileExists(script)) {
+        // VFS repack: the game root (temp loader folder) has no VPKs on disk, so hand the vanilla
+        // main menu / HUD layout to the overlay script as extracted files (launcher reads them
+        // from the .bins, same order as the engine).
+        std::wstring srcDir = P.cache + L"overlay-src";
+        std::wstring mmFile, hudFile;
+        bool hud = WantHudSafeZone();
+        if (g_vfsMode) {
+            MakeDirs(srcDir);
+            std::string data;
+            if (ReadVanillaOverlayFile("resource/ui/l4d360ui/mainmenu.res", data)) {
+                mmFile = srcDir + L"\\mainmenu.res";
+                if (WriteAll(mmFile, data.data(), data.size())) Log(L"overlay source: mainmenu.res (%zu bytes) from the .bins", data.size());
+                else mmFile.clear();
+            } else Log(L"overlay source: vanilla mainmenu.res not found in the .bins");
+            if (hud && ReadVanillaOverlayFile("scripts/hudlayout.res", data)) {
+                hudFile = srcDir + L"\\hudlayout.res";
+                if (WriteAll(hudFile, data.data(), data.size())) Log(L"overlay source: hudlayout.res (%zu bytes) from the .bins", data.size());
+                else hudFile.clear();
+            }
+        }
         wchar_t sys[MAX_PATH]; GetSystemDirectoryW(sys, MAX_PATH);
         std::wstring ps = std::wstring(sys) + L"\\WindowsPowerShell\\v1.0\\powershell.exe";
         std::wstring cmd = Quote(ps) + L" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File " + Quote(script) +
             L" -Vanilla " + Quote(P.steamDir) + L" -OutDir " + Quote(P.gameDir) +
             L" -ModVersion " + modVer + L" -Hash " W(L4D2MOD_COMMIT);
         if (release) cmd += L" -Release";
-        if (WantHudSafeZone()) cmd += L" -HudSafeZone";
+        if (hud) cmd += L" -HudSafeZone";
+        if (!mmFile.empty()) cmd += L" -MainMenuFile " + Quote(mmFile);
+        if (!hudFile.empty()) cmd += L" -HudLayoutFile " + Quote(hudFile);
         Log(L"display overlay: %s", cmd.c_str());
         STARTUPINFOW si{ sizeof(si) }; PROCESS_INFORMATION pi{};
         std::vector<wchar_t> buf(cmd.begin(), cmd.end()); buf.push_back(0);
@@ -1365,6 +1676,7 @@ static bool BuildGameDir() {
         } else {
             Log(L"display overlay: powershell start failed (%lu)", GetLastError());
         }
+        if (g_vfsMode) RemoveTree(srcDir);
     } else {
         Log(L"display overlay: %s not found", script.c_str());
     }
@@ -1504,6 +1816,7 @@ static int StartGame(const std::wstring& cmdline) {
     SetEnvironmentVariableW(L4D2MOD_ENV_ROOT, NoSlash(P.root).c_str());
     SetEnvironmentVariableW(L4D2MOD_ENV_GAMEDIR, P.gameDir.c_str());
     SetEnvironmentVariableW(L4D2MOD_ENV_STEAMDIR, P.steamDir.c_str());
+    SetEnvironmentVariableW(L4D2MOD_ENV_VFSEXE, g_vfsMode ? P.self.c_str() : nullptr);
     SetEnvironmentVariableW(L"__COMPAT_LAYER", L"HighDpiAware");
     // DXVK only exists on the Vulkan path (-vulkan loads bin\dxvk_d3d9.dll); with dx9 the game uses the
     // system d3d9.dll, so keep the environment vanilla there.
@@ -1578,18 +1891,30 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, LPWSTR, int) {
     if (RunUpdater()) return EXIT_OK;
     if (opt.updateOnly) { Log(L"--update-only: done, game not started"); return EXIT_OK; }
     if (!CheckModFiles()) return EXIT_SETUP;
+    if (C.version == 2) {
+        g_vfsMode = VfsEligible();
+        Log(L"vanilla mode: %s", g_vfsMode ? L"VFS (served from the .bins, nothing unpacked)"
+                                           : L"unpack to cache (old container format or redirect DLL)");
+        if (g_vfsMode && opt.verifyVanilla && !VerifyVfs()) return EXIT_SETUP;
+    }
     if (!opt.dryRun && !CheckSteamRunning()) return EXIT_SETUP;
-    if (C.version == 2 && !EnsureVanilla()) return EXIT_SETUP;
+    if (C.version == 2) {
+        if (g_vfsMode) { if (!SetupVfsLoader()) { CleanupLoader(); return EXIT_SETUP; } }
+        else if (!EnsureVanilla()) return EXIT_SETUP;
+    }
     if (C.version == 2 && opt.dryRun && !FileExists(P.steamDir + L"\\left4dead2.exe")) {
-        Log(L"dry run: game files not unpacked yet, game not started");
+        Log(L"dry run: game files not ready yet, game not started");
+        CleanupLoader();
         return EXIT_OK;
     }
-    if (!FindSteamInstall()) return EXIT_SETUP;
-    if (!BuildGameDir()) return EXIT_SETUP;
+    if (!FindSteamInstall()) { CleanupLoader(); return EXIT_SETUP; }
+    if (!BuildGameDir()) { CleanupLoader(); return EXIT_SETUP; }
     std::wstring cmdline;
-    if (!BuildCommandLine(cmdline)) return EXIT_REFUSED;
+    if (!BuildCommandLine(cmdline)) { CleanupLoader(); return EXIT_REFUSED; }
     Log(L"renderer=%s window=%s", cfg.renderer.c_str(), cfg.window.c_str());
     Log(L"command line: %s", cmdline.c_str());
-    if (opt.dryRun) { Log(L"dry run: game not started"); return EXIT_OK; }
-    return StartGame(cmdline);
+    if (opt.dryRun) { Log(L"dry run: game not started"); CleanupLoader(); return EXIT_OK; }
+    int rc = StartGame(cmdline);
+    CleanupLoader();
+    return rc;
 }

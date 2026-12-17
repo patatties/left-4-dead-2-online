@@ -8,7 +8,8 @@
 // reads them in DllMain; if one is missing the DLL refuses to load.
 #define L4D2MOD_ENV_ROOT     L"L4D2MOD_ROOT"      // Documents\My Games\Left 4 Dead 2
 #define L4D2MOD_ENV_GAMEDIR  L"L4D2MOD_GAMEDIR"   // the -game dir (inside ROOT\cache)
-#define L4D2MOD_ENV_STEAMDIR L"L4D2MOD_STEAMDIR"  // Steam install dir (read-only)
+#define L4D2MOD_ENV_STEAMDIR L"L4D2MOD_STEAMDIR"  // game root (Steam install, temp loader dir, or unpacked cache)
+#define L4D2MOD_ENV_VFSEXE   L"L4D2MOD_VFS_EXE"   // repack exe: vanilla files are read from its .bin files (VFS)
 
 #define L4D2MOD_REDIRECT_DLL L"l4d2mod_redirect.dll"
 
@@ -33,10 +34,13 @@ static_assert(sizeof(L4D2ModPayloadFooter) == 64, "footer must be 64 bytes");
 #define L4D2MOD_BIN_MAGIC "L4D2REPACK-BIN-1"          // exactly 16 bytes
 // Compiled into every stub that understands container v2. A new stub is only accepted by the
 // updater callbacks if it contains this marker (an older stub would not find its vanilla part).
-#define L4D2MOD_STUB_FEATURES "L4D2MOD-STUB-FEATURES:container2"
-// Compiled into the redirect DLL when it accepts a game root inside ROOT\cache\vanilla\ (repack v2).
-// The repack stub only takes a new mod part (update) whose redirect DLL contains this marker.
-#define L4D2MOD_REDIRECT_FEATURES "L4D2MOD-REDIRECT-FEATURES:vanilla-in-cache"
+// Both markers: container2 (legacy unpack to cache, v0.1.0/0.1.1) and vfs-repack (no unpacking: vanilla read
+// straight from the .bins by the VFS in the redirect DLL). Old stubs search for the container2 marker,
+// new stubs for vfs-repack; keeping both lets an old repack take a new mod part (it then runs in cache mode).
+#define L4D2MOD_STUB_FEATURES "L4D2MOD-STUB-FEATURES:container2 L4D2MOD-STUB-FEATURES:vfs-repack"
+#define L4D2MOD_STUB_FEATURES_VFS "L4D2MOD-STUB-FEATURES:vfs-repack"
+#define L4D2MOD_REDIRECT_FEATURES "L4D2MOD-REDIRECT-FEATURES:vanilla-in-cache L4D2MOD-REDIRECT-FEATURES:vfs-repack"
+#define L4D2MOD_REDIRECT_FEATURES_VFS "L4D2MOD-REDIRECT-FEATURES:vfs-repack"
 #pragma pack(push, 1)
 struct L4D2ModContainerFooter2 {
     char magic[16];

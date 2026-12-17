@@ -28,6 +28,8 @@
 #include <unordered_set>
 #include <intrin.h>
 #include "l4d2mod_shared.h"
+#include "vfs.h"
+using namespace l4d2vfs;
 
 namespace {
 
@@ -58,7 +60,11 @@ ORIG(DeleteFileA) ORIG(DeleteFileW)
 ORIG(RemoveDirectoryA) ORIG(RemoveDirectoryW)
 ORIG(MoveFileA) ORIG(MoveFileW)
 ORIG(MoveFileExA) ORIG(MoveFileExW)
-ORIG(CopyFileA) ORIG(CopyFileW)
+ORIG(CopyFileA) ORIG(CopyFileW) ORIG(ReadFile)
+ORIG(SetFilePointer) ORIG(SetFilePointerEx) ORIG(GetFileSize) ORIG(GetFileSizeEx)
+ORIG(GetFileInformationByHandle) ORIG(CloseHandle)
+ORIG(CreateFileMappingA) ORIG(CreateFileMappingW) ORIG(MapViewOfFile) ORIG(MapViewOfFileEx) ORIG(UnmapViewOfFile)
+ORIG(FindNextFileA) ORIG(FindNextFileW) ORIG(FindClose)
 ORIG(GetProcAddress)
 ORIG(LoadLibraryA) ORIG(LoadLibraryW) ORIG(LoadLibraryExA) ORIG(LoadLibraryExW)
 ORIG(CreateProcessA) ORIG(CreateProcessW)
@@ -295,20 +301,29 @@ bool MapPath(const std::wstring& full, Op op, std::wstring& out, bool& deny) {
         out = ov; return true;
     }
     case OpCreateIfMissing:
-        if (!ovExists && Exists(full)) return false;  // plain read of an existing file
+        if (!ovExists && (Exists(full) || VfsExists(full.c_str()))) return false;  // plain read of an existing file
         // fall through
     case OpWritePreserve:
-        if (!ovExists && Exists(full, &realAttr) && !(realAttr & FILE_ATTRIBUTE_DIRECTORY)) {
-            EnsureParent(ov);
-            o_CopyFileW(full.c_str(), ov.c_str(), TRUE);
-            o_SetFileAttributesW(ov.c_str(), FILE_ATTRIBUTE_NORMAL);
+        if (!ovExists) {
+            if (Exists(full, &realAttr) && !(realAttr & FILE_ATTRIBUTE_DIRECTORY)) {
+                EnsureParent(ov);
+                o_CopyFileW(full.c_str(), ov.c_str(), TRUE);
+                o_SetFileAttributesW(ov.c_str(), FILE_ATTRIBUTE_NORMAL);
+            } else if (!Exists(full)) {
+                // A vanilla file of the VFS archive: materialise it into the overlay before the game edits it.
+                DWORD va = 0; uint64_t vs = 0;
+                if (VfsGetAttributes(full.c_str(), &va, &vs) && !(va & FILE_ATTRIBUTE_DIRECTORY)) {
+                    VfsMaterialize(full.c_str(), ov);
+                    o_SetFileAttributesW(ov.c_str(), FILE_ATTRIBUTE_NORMAL);
+                }
+            }
         }
         out = ov; return true;
     case OpWrite:
         out = ov; return true;
     case OpDelete:
         if (ovExists) { out = ov; return true; }
-        if (Exists(full)) { deny = true; }
+        if (Exists(full) || VfsExists(full.c_str())) { deny = true; }
         return false;
     }
     return false;
@@ -374,12 +389,27 @@ HANDLE WINAPI H_CreateFileW(LPCWSTR n, DWORD a, DWORD s, LPSECURITY_ATTRIBUTES s
     std::wstring out; bool deny;
     if (Resolve(n, CreateOp(a, d, f), out, deny, L"CreateFileW")) return o_CreateFileW(out.c_str(), a, s, sa, d, f, t);
     if (deny) DENY_RET(INVALID_HANDLE_VALUE);
+    if (VfsActive()) {
+        bool write = (a & kWriteMask) || (f & FILE_FLAG_DELETE_ON_CLOSE) || d == CREATE_ALWAYS || d == CREATE_NEW || d == TRUNCATE_EXISTING;
+        if (!write) {
+            HANDLE vh = nullptr;
+            if (VfsTryOpen(n, a, d, f, &vh)) return vh;
+        }
+    }
     return o_CreateFileW(n, a, s, sa, d, f, t);
 }
 HANDLE WINAPI H_CreateFileA(LPCSTR n, DWORD a, DWORD s, LPSECURITY_ATTRIBUTES sa, DWORD d, DWORD f, HANDLE t) {
     std::wstring out; bool deny;
     if (ResolveA(n, CreateOp(a, d, f), out, deny, L"CreateFileA")) return o_CreateFileW(out.c_str(), a, s, sa, d, f, t);
     if (deny) DENY_RET(INVALID_HANDLE_VALUE);
+    if (VfsActive()) {
+        bool write = (a & kWriteMask) || (f & FILE_FLAG_DELETE_ON_CLOSE) || d == CREATE_ALWAYS || d == CREATE_NEW || d == TRUNCATE_EXISTING;
+        std::wstring w;
+        if (!write && ToWide(n, w)) {
+            HANDLE vh = nullptr;
+            if (VfsTryOpen(w.c_str(), a, d, f, &vh)) return vh;
+        }
+    }
     return o_CreateFileA(n, a, s, sa, d, f, t);
 }
 BOOL WINAPI H_CreateDirectoryW(LPCWSTR n, LPSECURITY_ATTRIBUTES sa) {
@@ -395,22 +425,62 @@ BOOL WINAPI H_CreateDirectoryA(LPCSTR n, LPSECURITY_ATTRIBUTES sa) {
 DWORD WINAPI H_GetFileAttributesW(LPCWSTR n) {
     std::wstring out; bool deny;
     if (Resolve(n, OpRead, out, deny, L"GetFileAttributesW")) return o_GetFileAttributesW(out.c_str());
-    return o_GetFileAttributesW(n);
+    DWORD a = o_GetFileAttributesW(n);
+    if (a == INVALID_FILE_ATTRIBUTES && VfsActive()) {
+        DWORD va = 0; uint64_t sz = 0;
+        if (VfsGetAttributes(n, &va, &sz)) return va;
+    }
+    return a;
 }
 DWORD WINAPI H_GetFileAttributesA(LPCSTR n) {
     std::wstring out; bool deny;
     if (ResolveA(n, OpRead, out, deny, L"GetFileAttributesA")) return o_GetFileAttributesW(out.c_str());
-    return o_GetFileAttributesA(n);
+    DWORD a = o_GetFileAttributesA(n);
+    if (a == INVALID_FILE_ATTRIBUTES && VfsActive()) {
+        std::wstring w;
+        if (ToWide(n, w)) {
+            DWORD va = 0; uint64_t sz = 0;
+            if (VfsGetAttributes(w.c_str(), &va, &sz)) return va;
+        }
+    }
+    return a;
 }
 BOOL WINAPI H_GetFileAttributesExW(LPCWSTR n, GET_FILEEX_INFO_LEVELS l, LPVOID i) {
     std::wstring out; bool deny;
     if (Resolve(n, OpRead, out, deny, L"GetFileAttributesExW")) return o_GetFileAttributesExW(out.c_str(), l, i);
-    return o_GetFileAttributesExW(n, l, i);
+    BOOL ok = o_GetFileAttributesExW(n, l, i);
+    if (!ok && VfsActive() && l == GetFileExInfoStandard) {
+        DWORD va = 0; uint64_t sz = 0;
+        if (VfsGetAttributes(n, &va, &sz)) {
+            auto* dt = (WIN32_FILE_ATTRIBUTE_DATA*)i;
+            memset(dt, 0, sizeof *dt);
+            dt->dwFileAttributes = va;
+            dt->nFileSizeHigh = (DWORD)(sz >> 32);
+            dt->nFileSizeLow = (DWORD)sz;
+            return TRUE;
+        }
+    }
+    return ok;
 }
 BOOL WINAPI H_GetFileAttributesExA(LPCSTR n, GET_FILEEX_INFO_LEVELS l, LPVOID i) {
     std::wstring out; bool deny;
     if (ResolveA(n, OpRead, out, deny, L"GetFileAttributesExA")) return o_GetFileAttributesExW(out.c_str(), l, i);
-    return o_GetFileAttributesExA(n, l, i);
+    BOOL ok = o_GetFileAttributesExA(n, l, i);
+    if (!ok && VfsActive() && l == GetFileExInfoStandard) {
+        std::wstring w;
+        if (ToWide(n, w)) {
+            DWORD va = 0; uint64_t sz = 0;
+            if (VfsGetAttributes(w.c_str(), &va, &sz)) {
+                auto* dt = (WIN32_FILE_ATTRIBUTE_DATA*)i;
+                memset(dt, 0, sizeof *dt);
+                dt->dwFileAttributes = va;
+                dt->nFileSizeHigh = (DWORD)(sz >> 32);
+                dt->nFileSizeLow = (DWORD)sz;
+                return TRUE;
+            }
+        }
+    }
+    return ok;
 }
 BOOL WINAPI H_SetFileAttributesW(LPCWSTR n, DWORD a) {
     std::wstring out; bool deny;
@@ -424,11 +494,25 @@ BOOL WINAPI H_SetFileAttributesA(LPCSTR n, DWORD a) {
 }
 HANDLE WINAPI H_FindFirstFileW(LPCWSTR n, LPWIN32_FIND_DATAW d) {
     std::wstring out; bool deny;
+    // A find in the game root (temp loader dir) sees virtual archive entries, the extracted loader
+    // files and the overlay merged; the VFS layer handles that before any path mapping.
+    if (VfsActive()) {
+        HANDLE vh = nullptr;
+        if (VfsFindFirst(n, d, &vh)) return vh;
+    }
     if (Resolve(n, OpFind, out, deny, L"FindFirstFileW")) return o_FindFirstFileW(out.c_str(), d);
     return o_FindFirstFileW(n, d);
 }
 HANDLE WINAPI H_FindFirstFileA(LPCSTR n, LPWIN32_FIND_DATAA d) {
     std::wstring out; bool deny;
+    if (VfsActive()) {
+        std::wstring w;
+        if (ToWide(n, w)) {
+            WIN32_FIND_DATAW wd{};
+            HANDLE vh = nullptr;
+            if (VfsFindFirst(w.c_str(), &wd, &vh)) { FindDataWtoA(wd, d); return vh; }
+        }
+    }
     if (ResolveA(n, OpFind, out, deny, L"FindFirstFileA")) {
         WIN32_FIND_DATAW wd;
         HANDLE h = o_FindFirstFileW(out.c_str(), &wd);
@@ -439,11 +523,34 @@ HANDLE WINAPI H_FindFirstFileA(LPCSTR n, LPWIN32_FIND_DATAA d) {
 }
 HANDLE WINAPI H_FindFirstFileExW(LPCWSTR n, FINDEX_INFO_LEVELS l, LPVOID d, FINDEX_SEARCH_OPS so, LPVOID sf, DWORD fl) {
     std::wstring out; bool deny;
+    if (VfsActive()) {
+        WIN32_FIND_DATAW wd{};
+        HANDLE vh = nullptr;
+        if (VfsFindFirst(n, &wd, &vh)) {
+            if (l == FindExInfoStandard) {
+                auto* fd = (WIN32_FIND_DATAW*)d;
+                *fd = wd;
+            } else if (l == FindExInfoBasic) {
+                auto* fd = (WIN32_FIND_DATAW*)d;
+                *fd = wd;
+                fd->cAlternateFileName[0] = 0;
+            }
+            return vh;
+        }
+    }
     if (Resolve(n, OpFind, out, deny, L"FindFirstFileExW")) return o_FindFirstFileExW(out.c_str(), l, d, so, sf, fl);
     return o_FindFirstFileExW(n, l, d, so, sf, fl);
 }
 HANDLE WINAPI H_FindFirstFileExA(LPCSTR n, FINDEX_INFO_LEVELS l, LPVOID d, FINDEX_SEARCH_OPS so, LPVOID sf, DWORD fl) {
     std::wstring out; bool deny;
+    if (VfsActive()) {
+        std::wstring w;
+        if (ToWide(n, w)) {
+            WIN32_FIND_DATAW wd{};
+            HANDLE vh = nullptr;
+            if (VfsFindFirst(w.c_str(), &wd, &vh)) { FindDataWtoA(wd, (WIN32_FIND_DATAA*)d); return vh; }
+        }
+    }
     if (ResolveA(n, OpFind, out, deny, L"FindFirstFileExA")) {
         WIN32_FIND_DATAW wd;
         HANDLE h = o_FindFirstFileExW(out.c_str(), l, &wd, so, sf, fl);
@@ -451,6 +558,23 @@ HANDLE WINAPI H_FindFirstFileExA(LPCSTR n, FINDEX_INFO_LEVELS l, LPVOID d, FINDE
         return h;
     }
     return o_FindFirstFileExA(n, l, d, so, sf, fl);
+}
+BOOL WINAPI H_FindNextFileW(HANDLE h, LPWIN32_FIND_DATAW d) {
+    if (VfsIsFindHandle(h)) return VfsFindNext(h, d) ? TRUE : FALSE;
+    return o_FindNextFileW(h, d);
+}
+BOOL WINAPI H_FindNextFileA(HANDLE h, LPWIN32_FIND_DATAA d) {
+    if (VfsIsFindHandle(h)) {
+        WIN32_FIND_DATAW wd{};
+        if (!VfsFindNext(h, &wd)) return FALSE;
+        FindDataWtoA(wd, d);
+        return TRUE;
+    }
+    return o_FindNextFileA(h, d);
+}
+BOOL WINAPI H_FindClose(HANDLE h) {
+    if (VfsFindClose(h)) return TRUE;
+    return o_FindClose(h);
 }
 BOOL WINAPI H_DeleteFileW(LPCWSTR n) {
     std::wstring out; bool deny;
@@ -536,6 +660,109 @@ BOOL WINAPI H_CopyFileA(LPCSTR a, LPCSTR b, BOOL fail) {
         [fail](LPCWSTR x, LPCWSTR y) { return o_CopyFileW(x, y, fail); });
 }
 
+// ---- VFS on virtual handles: every operation on a handle served from the archive is answered
+// from the .bin files; the handle itself is a real disk handle so CRT/engine checks accept it.
+BOOL WINAPI H_CloseHandle(HANDLE h) {
+    if (VfsIsHandle(h) && VfsClose(h)) return TRUE;
+    if (VfsIsFindHandle(h) && VfsFindClose(h)) return TRUE;
+    if (VfsIsMapHandle(h) && VfsClose(h)) return TRUE;
+    return o_CloseHandle(h);
+}
+BOOL WINAPI H_ReadFile(HANDLE h, LPVOID buf, DWORD n, LPDWORD got, LPOVERLAPPED ov) {
+    if (VfsIsHandle(h)) {
+        if (ov) Log(L"vfs: ReadFile with OVERLAPPED on a virtual file (served synchronously)");
+        DWORD g = 0;
+        BOOL ok = VfsRead(h, buf, n, &g) ? TRUE : FALSE;
+        if (got) *got = g;
+        return ok;
+    }
+    return o_ReadFile(h, buf, n, got, ov);
+}
+DWORD WINAPI H_SetFilePointer(HANDLE h, LONG dist, PLONG high, DWORD method) {
+    if (VfsIsHandle(h)) {
+        int64_t d = (int64_t)dist;
+        if (high) d |= ((int64_t)*high << 32);
+        int64_t np = 0;
+        if (!VfsSeek(h, d, method, &np)) return INVALID_SET_FILE_POINTER;
+        if (high) *high = (LONG)((uint64_t)np >> 32);
+        return (DWORD)((uint64_t)np & 0xFFFFFFFFu);
+    }
+    return o_SetFilePointer(h, dist, high, method);
+}
+BOOL WINAPI H_SetFilePointerEx(HANDLE h, LARGE_INTEGER dist, PLARGE_INTEGER newPos, DWORD method) {
+    if (VfsIsHandle(h)) {
+        int64_t np = 0;
+        if (!VfsSeek(h, dist.QuadPart, method, &np)) return FALSE;
+        if (newPos) newPos->QuadPart = np;
+        return TRUE;
+    }
+    return o_SetFilePointerEx(h, dist, newPos, method);
+}
+DWORD WINAPI H_GetFileSize(HANDLE h, LPDWORD high) {
+    if (VfsIsHandle(h)) {
+        uint64_t sz = 0;
+        if (!VfsSize(h, &sz)) return INVALID_FILE_SIZE;
+        if (high) *high = (DWORD)(sz >> 32);
+        return (DWORD)(sz & 0xFFFFFFFFu);
+    }
+    return o_GetFileSize(h, high);
+}
+BOOL WINAPI H_GetFileSizeEx(HANDLE h, PLARGE_INTEGER sz) {
+    if (VfsIsHandle(h)) {
+        uint64_t s = 0;
+        if (!VfsSize(h, &s)) return FALSE;
+        sz->QuadPart = (LONGLONG)s;
+        return TRUE;
+    }
+    return o_GetFileSizeEx(h, sz);
+}
+BOOL WINAPI H_GetFileInformationByHandle(HANDLE h, LPBY_HANDLE_FILE_INFORMATION info) {
+    if (VfsIsHandle(h)) return VfsInfo(h, info) ? TRUE : FALSE;
+    return o_GetFileInformationByHandle(h, info);
+}
+HANDLE WINAPI H_CreateFileMappingW(HANDLE h, LPSECURITY_ATTRIBUTES sa, DWORD prot, DWORD hi, DWORD lo, LPCWSTR name) {
+    if (VfsIsHandle(h)) {
+        HANDLE m = nullptr;
+        if (VfsCreateMapping(h, &m)) return m;
+        SetLastError(ERROR_NOT_ENOUGH_MEMORY);
+        return nullptr;
+    }
+    return o_CreateFileMappingW(h, sa, prot, hi, lo, name);
+}
+HANDLE WINAPI H_CreateFileMappingA(HANDLE h, LPSECURITY_ATTRIBUTES sa, DWORD prot, DWORD hi, DWORD lo, LPCSTR name) {
+    if (VfsIsHandle(h)) {
+        HANDLE m = nullptr;
+        if (VfsCreateMapping(h, &m)) return m;
+        SetLastError(ERROR_NOT_ENOUGH_MEMORY);
+        return nullptr;
+    }
+    return o_CreateFileMappingA(h, sa, prot, hi, lo, name);
+}
+LPVOID WINAPI H_MapViewOfFile(HANDLE hMap, DWORD access, DWORD hi, DWORD lo, SIZE_T bytes) {
+    if (VfsIsMapHandle(hMap)) {
+        uint64_t off = ((uint64_t)hi << 32) | lo;
+        void* p = nullptr;
+        if (VfsMapView(hMap, off, bytes, &p)) return p;
+        SetLastError(ERROR_NOT_ENOUGH_MEMORY);
+        return nullptr;
+    }
+    return o_MapViewOfFile(hMap, access, hi, lo, bytes);
+}
+LPVOID WINAPI H_MapViewOfFileEx(HANDLE hMap, DWORD access, DWORD hi, DWORD lo, SIZE_T bytes, LPVOID base) {
+    if (VfsIsMapHandle(hMap)) {
+        uint64_t off = ((uint64_t)hi << 32) | lo;
+        void* p = nullptr;
+        if (VfsMapView(hMap, off, bytes, &p)) return p;
+        SetLastError(ERROR_NOT_ENOUGH_MEMORY);
+        return nullptr;
+    }
+    return o_MapViewOfFileEx(hMap, access, hi, lo, bytes, base);
+}
+BOOL WINAPI H_UnmapViewOfFile(LPCVOID p) {
+    if (VfsUnmapView(const_cast<void*>(p))) return TRUE;
+    return o_UnmapViewOfFile(p);
+}
+
 void PatchAllModules();
 
 // A re-spawned left4dead2.exe (engine restart) gets the same layer; if that fails it is stopped.
@@ -612,6 +839,10 @@ Hook g_hooks[] = {
     H(GetFileAttributesA), H(GetFileAttributesW), H(GetFileAttributesExA), H(GetFileAttributesExW),
     H(SetFileAttributesA), H(SetFileAttributesW),
     H(FindFirstFileA), H(FindFirstFileW), H(FindFirstFileExA), H(FindFirstFileExW),
+    H(FindNextFileA), H(FindNextFileW), H(FindClose),
+    H(ReadFile), H(SetFilePointer), H(SetFilePointerEx), H(GetFileSize), H(GetFileSizeEx),
+    H(GetFileInformationByHandle), H(CloseHandle),
+    H(CreateFileMappingA), H(CreateFileMappingW), H(MapViewOfFile), H(MapViewOfFileEx), H(UnmapViewOfFile),
     H(DeleteFileA), H(DeleteFileW), H(RemoveDirectoryA), H(RemoveDirectoryW),
     H(MoveFileA), H(MoveFileW), H(MoveFileExA), H(MoveFileExW), H(CopyFileA), H(CopyFileW),
     H(GetProcAddress), H(LoadLibraryA), H(LoadLibraryW), H(LoadLibraryExA), H(LoadLibraryExW),
@@ -936,6 +1167,11 @@ DWORD WINAPI TestHookThread(LPVOID) {
 
 } // namespace
 
+// Log handle for the VFS module (same redirect.log).
+namespace l4d2vfs {
+HANDLE VfsLogHandle() { return g_log; }
+}
+
 extern "C" __declspec(dllexport) int L4D2ModRedirectIsActive() { return g_active ? 1 : 0; }
 
 BOOL APIENTRY DllMain(HMODULE h, DWORD reason, LPVOID) {
@@ -976,6 +1212,16 @@ BOOL APIENTRY DllMain(HMODULE h, DWORD reason, LPVOID) {
     g_trace = EnvMs(L"L4D2MOD_TRACE", 0) != 0;
     g_test = EnvMs(L"L4D2MOD_TEST", 0) != 0;
     Log(L"cmdline: %s", GetCommandLineW());
+    {
+        std::wstring vfsExe = EnvDir(L4D2MOD_ENV_VFSEXE);
+        if (!vfsExe.empty()) {
+            Log(L"vfs exe: %s", vfsExe.c_str());
+            if (l4d2vfs::VfsInit(g.steamdir, vfsExe, g.overlay))
+                Log(L"vfs active: game files served directly from the repack .exe/.bins (%s)", g.steamdir.c_str());
+            else
+                Log(L"vfs init FAILED: vanilla files are not available");
+        }
+    }
     g_active = true;
     PatchAllModules();
     if (auto reg = (LdrRegisterDllNotification_t)GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "LdrRegisterDllNotification")) {
