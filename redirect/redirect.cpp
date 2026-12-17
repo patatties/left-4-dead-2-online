@@ -24,6 +24,7 @@
 #include <vector>
 #include <cstdarg>
 #include <cstdio>
+#include <cstdlib>
 #include <algorithm>
 #include <unordered_set>
 #include <intrin.h>
@@ -167,6 +168,13 @@ void Log(const wchar_t* fmt, ...) {
     EnterCriticalSection(&g_logLock);
     WriteFile(g_log, out, n, &w, nullptr);
     LeaveCriticalSection(&g_logLock);
+}
+
+// A CRT invalid-parameter call aborts the game with __fastfail (0xC0000409) and WER points at our DLL.
+// Log the expression/function/file/line so the cause is visible, then return (the CRT call then fails).
+void __cdecl OnInvalidParameter(const wchar_t* expr, const wchar_t* fn, const wchar_t* file, unsigned int line, uintptr_t) {
+    Log(L"CRT invalid parameter: expr=%s fn=%s file=%s line=%u",
+        expr ? expr : L"(null)", fn ? fn : L"(null)", file ? file : L"(null)", line);
 }
 
 // Redirect lines are logged once per (function, path): the engine re-reads the same cfg files often.
@@ -1277,6 +1285,7 @@ BOOL APIENTRY DllMain(HMODULE h, DWORD reason, LPVOID) {
     if (!LoadConfig()) return FALSE;
     InitializeCriticalSection(&g_logLock);
     InitializeCriticalSection(&g_patchLock);
+    _set_invalid_parameter_handler(OnInvalidParameter);
     std::wstring logPath = g.logs + L"redirect.log";   // logs\ is created by the launcher
     g_log = CreateFileW(logPath.c_str(), FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
                           OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
