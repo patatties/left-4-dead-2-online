@@ -232,12 +232,16 @@ bool MapPath(const std::wstring& full, Op op, std::wstring& out, bool& deny) {
         std::wstring rel = full.substr(root.size());
         std::wstring dst = g.steamdir + rel;
         if (op == OpRead) {
-            if (Exists(full) || !Exists(dst)) return false;
+            if (Exists(full) || !(Exists(dst) || (VfsActive() && VfsExists(dst.c_str())))) return false;
         } else {
             size_t c2 = full.find_last_of(L'\\');
             if (c2 != std::wstring::npos && Exists(full.substr(0, c2))) return false;
             size_t c3 = dst.find_last_of(L'\\');
-            if (c3 == std::wstring::npos || !Exists(dst.substr(0, c3))) return false;
+            if (c3 == std::wstring::npos) return false;
+            std::wstring dd = dst.substr(0, c3);
+            DWORD va = 0; uint64_t vsz = 0;
+            bool vdir = VfsActive() && VfsGetAttributes(dd.c_str(), &va, &vsz) && (va & FILE_ATTRIBUTE_DIRECTORY);
+            if (!Exists(dd) && !vdir) return false;
         }
         out = dst;
         return true;
@@ -387,7 +391,14 @@ void FindDataWtoA(const WIN32_FIND_DATAW& w, WIN32_FIND_DATAA* a) {
 // ---------------------------------------------------------------- hooks
 HANDLE WINAPI H_CreateFileW(LPCWSTR n, DWORD a, DWORD s, LPSECURITY_ATTRIBUTES sa, DWORD d, DWORD f, HANDLE t) {
     std::wstring out; bool deny;
-    if (Resolve(n, CreateOp(a, d, f), out, deny, L"CreateFileW")) return o_CreateFileW(out.c_str(), a, s, sa, d, f, t);
+    if (Resolve(n, CreateOp(a, d, f), out, deny, L"CreateFileW")) {
+        // The target may be a virtual file (e.g. a GAME_ROOT fall-through to a vanilla file of the VFS).
+        if (VfsActive()) {
+            HANDLE vh = nullptr;
+            if (VfsTryOpen(out.c_str(), a, d, f, &vh)) return vh;
+        }
+        return o_CreateFileW(out.c_str(), a, s, sa, d, f, t);
+    }
     if (deny) DENY_RET(INVALID_HANDLE_VALUE);
     if (VfsActive()) {
         bool write = (a & kWriteMask) || (f & FILE_FLAG_DELETE_ON_CLOSE) || d == CREATE_ALWAYS || d == CREATE_NEW || d == TRUNCATE_EXISTING;
@@ -400,7 +411,13 @@ HANDLE WINAPI H_CreateFileW(LPCWSTR n, DWORD a, DWORD s, LPSECURITY_ATTRIBUTES s
 }
 HANDLE WINAPI H_CreateFileA(LPCSTR n, DWORD a, DWORD s, LPSECURITY_ATTRIBUTES sa, DWORD d, DWORD f, HANDLE t) {
     std::wstring out; bool deny;
-    if (ResolveA(n, CreateOp(a, d, f), out, deny, L"CreateFileA")) return o_CreateFileW(out.c_str(), a, s, sa, d, f, t);
+    if (ResolveA(n, CreateOp(a, d, f), out, deny, L"CreateFileA")) {
+        if (VfsActive()) {
+            HANDLE vh = nullptr;
+            if (VfsTryOpen(out.c_str(), a, d, f, &vh)) return vh;
+        }
+        return o_CreateFileW(out.c_str(), a, s, sa, d, f, t);
+    }
     if (deny) DENY_RET(INVALID_HANDLE_VALUE);
     if (VfsActive()) {
         bool write = (a & kWriteMask) || (f & FILE_FLAG_DELETE_ON_CLOSE) || d == CREATE_ALWAYS || d == CREATE_NEW || d == TRUNCATE_EXISTING;
@@ -424,7 +441,14 @@ BOOL WINAPI H_CreateDirectoryA(LPCSTR n, LPSECURITY_ATTRIBUTES sa) {
 }
 DWORD WINAPI H_GetFileAttributesW(LPCWSTR n) {
     std::wstring out; bool deny;
-    if (Resolve(n, OpRead, out, deny, L"GetFileAttributesW")) return o_GetFileAttributesW(out.c_str());
+    if (Resolve(n, OpRead, out, deny, L"GetFileAttributesW")) {
+        DWORD a = o_GetFileAttributesW(out.c_str());
+        if (a == INVALID_FILE_ATTRIBUTES && VfsActive()) {
+            DWORD va = 0; uint64_t sz = 0;
+            if (VfsGetAttributes(out.c_str(), &va, &sz)) return va;
+        }
+        return a;
+    }
     DWORD a = o_GetFileAttributesW(n);
     if (a == INVALID_FILE_ATTRIBUTES && VfsActive()) {
         DWORD va = 0; uint64_t sz = 0;
@@ -434,7 +458,14 @@ DWORD WINAPI H_GetFileAttributesW(LPCWSTR n) {
 }
 DWORD WINAPI H_GetFileAttributesA(LPCSTR n) {
     std::wstring out; bool deny;
-    if (ResolveA(n, OpRead, out, deny, L"GetFileAttributesA")) return o_GetFileAttributesW(out.c_str());
+    if (ResolveA(n, OpRead, out, deny, L"GetFileAttributesA")) {
+        DWORD a = o_GetFileAttributesW(out.c_str());
+        if (a == INVALID_FILE_ATTRIBUTES && VfsActive()) {
+            DWORD va = 0; uint64_t sz = 0;
+            if (VfsGetAttributes(out.c_str(), &va, &sz)) return va;
+        }
+        return a;
+    }
     DWORD a = o_GetFileAttributesA(n);
     if (a == INVALID_FILE_ATTRIBUTES && VfsActive()) {
         std::wstring w;
@@ -447,7 +478,21 @@ DWORD WINAPI H_GetFileAttributesA(LPCSTR n) {
 }
 BOOL WINAPI H_GetFileAttributesExW(LPCWSTR n, GET_FILEEX_INFO_LEVELS l, LPVOID i) {
     std::wstring out; bool deny;
-    if (Resolve(n, OpRead, out, deny, L"GetFileAttributesExW")) return o_GetFileAttributesExW(out.c_str(), l, i);
+    if (Resolve(n, OpRead, out, deny, L"GetFileAttributesExW")) {
+        BOOL ok = o_GetFileAttributesExW(out.c_str(), l, i);
+        if (!ok && VfsActive() && l == GetFileExInfoStandard) {
+            DWORD va = 0; uint64_t sz = 0;
+            if (VfsGetAttributes(out.c_str(), &va, &sz)) {
+                auto* dt = (WIN32_FILE_ATTRIBUTE_DATA*)i;
+                memset(dt, 0, sizeof *dt);
+                dt->dwFileAttributes = va;
+                dt->nFileSizeHigh = (DWORD)(sz >> 32);
+                dt->nFileSizeLow = (DWORD)sz;
+                return TRUE;
+            }
+        }
+        return ok;
+    }
     BOOL ok = o_GetFileAttributesExW(n, l, i);
     if (!ok && VfsActive() && l == GetFileExInfoStandard) {
         DWORD va = 0; uint64_t sz = 0;
@@ -464,7 +509,21 @@ BOOL WINAPI H_GetFileAttributesExW(LPCWSTR n, GET_FILEEX_INFO_LEVELS l, LPVOID i
 }
 BOOL WINAPI H_GetFileAttributesExA(LPCSTR n, GET_FILEEX_INFO_LEVELS l, LPVOID i) {
     std::wstring out; bool deny;
-    if (ResolveA(n, OpRead, out, deny, L"GetFileAttributesExA")) return o_GetFileAttributesExW(out.c_str(), l, i);
+    if (ResolveA(n, OpRead, out, deny, L"GetFileAttributesExA")) {
+        BOOL ok = o_GetFileAttributesExW(out.c_str(), l, i);
+        if (!ok && VfsActive() && l == GetFileExInfoStandard) {
+            DWORD va = 0; uint64_t sz = 0;
+            if (VfsGetAttributes(out.c_str(), &va, &sz)) {
+                auto* dt = (WIN32_FILE_ATTRIBUTE_DATA*)i;
+                memset(dt, 0, sizeof *dt);
+                dt->dwFileAttributes = va;
+                dt->nFileSizeHigh = (DWORD)(sz >> 32);
+                dt->nFileSizeLow = (DWORD)sz;
+                return TRUE;
+            }
+        }
+        return ok;
+    }
     BOOL ok = o_GetFileAttributesExA(n, l, i);
     if (!ok && VfsActive() && l == GetFileExInfoStandard) {
         std::wstring w;
@@ -500,7 +559,10 @@ HANDLE WINAPI H_FindFirstFileW(LPCWSTR n, LPWIN32_FIND_DATAW d) {
         HANDLE vh = nullptr;
         if (VfsFindFirst(n, d, &vh)) return vh;
     }
-    if (Resolve(n, OpFind, out, deny, L"FindFirstFileW")) return o_FindFirstFileW(out.c_str(), d);
+    if (Resolve(n, OpFind, out, deny, L"FindFirstFileW")) {
+        if (VfsActive()) { HANDLE vh = nullptr; if (VfsFindFirst(out.c_str(), d, &vh)) return vh; }
+        return o_FindFirstFileW(out.c_str(), d);
+    }
     return o_FindFirstFileW(n, d);
 }
 HANDLE WINAPI H_FindFirstFileA(LPCSTR n, LPWIN32_FIND_DATAA d) {
@@ -515,7 +577,9 @@ HANDLE WINAPI H_FindFirstFileA(LPCSTR n, LPWIN32_FIND_DATAA d) {
     }
     if (ResolveA(n, OpFind, out, deny, L"FindFirstFileA")) {
         WIN32_FIND_DATAW wd;
-        HANDLE h = o_FindFirstFileW(out.c_str(), &wd);
+        HANDLE h = INVALID_HANDLE_VALUE;
+        if (VfsActive() && VfsFindFirst(out.c_str(), &wd, &h)) { FindDataWtoA(wd, d); return h; }
+        h = o_FindFirstFileW(out.c_str(), &wd);
         if (h != INVALID_HANDLE_VALUE) FindDataWtoA(wd, d);
         return h;   // FindNextFileA works on any find handle
     }
@@ -538,7 +602,19 @@ HANDLE WINAPI H_FindFirstFileExW(LPCWSTR n, FINDEX_INFO_LEVELS l, LPVOID d, FIND
             return vh;
         }
     }
-    if (Resolve(n, OpFind, out, deny, L"FindFirstFileExW")) return o_FindFirstFileExW(out.c_str(), l, d, so, sf, fl);
+    if (Resolve(n, OpFind, out, deny, L"FindFirstFileExW")) {
+        if (VfsActive()) {
+            WIN32_FIND_DATAW wd{};
+            HANDLE vh = nullptr;
+            if (VfsFindFirst(out.c_str(), &wd, &vh)) {
+                auto* fd = (WIN32_FIND_DATAW*)d;
+                *fd = wd;
+                if (l == FindExInfoBasic) fd->cAlternateFileName[0] = 0;
+                return vh;
+            }
+        }
+        return o_FindFirstFileExW(out.c_str(), l, d, so, sf, fl);
+    }
     return o_FindFirstFileExW(n, l, d, so, sf, fl);
 }
 HANDLE WINAPI H_FindFirstFileExA(LPCSTR n, FINDEX_INFO_LEVELS l, LPVOID d, FINDEX_SEARCH_OPS so, LPVOID sf, DWORD fl) {
@@ -552,6 +628,11 @@ HANDLE WINAPI H_FindFirstFileExA(LPCSTR n, FINDEX_INFO_LEVELS l, LPVOID d, FINDE
         }
     }
     if (ResolveA(n, OpFind, out, deny, L"FindFirstFileExA")) {
+        if (VfsActive()) {
+            WIN32_FIND_DATAW wd{};
+            HANDLE vh = nullptr;
+            if (VfsFindFirst(out.c_str(), &wd, &vh)) { FindDataWtoA(wd, (WIN32_FIND_DATAA*)d); return vh; }
+        }
         WIN32_FIND_DATAW wd;
         HANDLE h = o_FindFirstFileExW(out.c_str(), l, &wd, so, sf, fl);
         if (h != INVALID_HANDLE_VALUE) FindDataWtoA(wd, (WIN32_FIND_DATAA*)d);
