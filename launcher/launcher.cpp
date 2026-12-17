@@ -703,10 +703,30 @@ static std::string PatchStub(const std::string& stub, const std::wstring& ver, b
 }
 
 static int OpsReplaceStub(void*, const wchar_t* stubPath, const wchar_t* ver) {
-    Container c; std::string stub;
+    Container c, as; std::string stub;
     if (!ReloadContainer(c) || !ReadAll(stubPath, stub)) return L4D2UPD_OPS_FAIL;
-    if (stub.size() < 2 || stub.compare(0, 2, "MZ") != 0) { Log(L"repack: new stub %s is not an exe; kept the current stub", ver); return L4D2UPD_OPS_FAIL; }
-    if (c.version == 2 && stub.find(kStubFeatures) == std::string::npos) {
+    if (stub.size() < 0x40 || stub.compare(0, 2, "MZ") != 0) { Log(L"repack: new stub %s is not an exe; kept the current stub", ver); return L4D2UPD_OPS_FAIL; }
+    auto u32 = [&](size_t o) {
+        return (unsigned int)(unsigned char)stub[o] | ((unsigned int)(unsigned char)stub[o + 1] << 8) |
+               ((unsigned int)(unsigned char)stub[o + 2] << 16) | ((unsigned int)(unsigned char)stub[o + 3] << 24);
+    };
+    unsigned int pe = u32(0x3c);
+    if (pe > stub.size() - 24 || memcmp(stub.data() + pe, "PE\0\0", 4) != 0) {
+        Log(L"repack: new stub %s is not a PE executable; kept the current stub", ver);
+        return L4D2UPD_OPS_FAIL;
+    }
+    // A release stub asset is a bare launcher exe. Reject a full repack container (stub + mod part +
+    // vanilla reference + footer) or a damaged container, which would nest a container inside the stub.
+    std::wstring err;
+    if (!SplitContainerBytes(stub, as, err)) {
+        Log(L"repack: new stub %s is damaged (%s); kept the current stub", ver, err.c_str());
+        return L4D2UPD_OPS_FAIL;
+    }
+    if (as.version != 0) {
+        Log(L"repack: new stub %s is a full repack container (v%d), not a bare stub; kept the current stub", ver, as.version);
+        return L4D2UPD_OPS_FAIL;
+    }
+    if (stub.find(kStubFeatures) == std::string::npos) {
         Log(L"repack: new stub %s does not understand the vanilla part (container v2); kept the current stub", ver);
         return L4D2UPD_OPS_FAIL;
     }

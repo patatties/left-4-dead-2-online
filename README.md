@@ -4,7 +4,7 @@ A modernisation layer for Left 4 Dead 2, run through the TwoFly launcher.
 
 This repository holds only our own mod files. It contains **no** game files: you need your own copy of Left 4 Dead 2 from Steam (AppID 550).
 
-Status: v0.1.3 — modern resolutions/ultrawide, Steam lobbies and LAN work; the private repack runs the vanilla game straight from its `.bin` parts via a virtual filesystem (nothing is unpacked).
+Status: v0.1.4 — modern resolutions/ultrawide, Steam lobbies and LAN work; the private repack runs the vanilla game straight from its `.bin` parts via a virtual filesystem (nothing is unpacked).
 
 - Hooks and proxies only load when the game runs with `-insecure` (no VAC servers), which the launcher enforces.
 - Settings, logs and cache are stored in `Documents\My Games\Left 4 Dead 2\`.
