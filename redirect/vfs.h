@@ -11,6 +11,7 @@ namespace l4d2vfs {
 
 bool VfsInit(const std::wstring& gameRoot, const std::wstring& repackExe, const std::wstring& overlayRoot);
 bool VfsActive();
+void VfsShutdown();   // DLL_PROCESS_DETACH: stop serving (the static state may already be destroyed) 
 
 bool VfsTryOpen(const wchar_t* path, DWORD access, DWORD disposition, DWORD flags, HANDLE* out);
 bool VfsPrepareWrite(const wchar_t* path);

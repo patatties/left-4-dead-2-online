@@ -24,7 +24,7 @@
 #include <vector>
 #include <cstdarg>
 #include <cstdio>
-#include <cstdlib>
+#include <exception>
 #include <algorithm>
 #include <unordered_set>
 #include <intrin.h>
@@ -61,7 +61,7 @@ ORIG(DeleteFileA) ORIG(DeleteFileW)
 ORIG(RemoveDirectoryA) ORIG(RemoveDirectoryW)
 ORIG(MoveFileA) ORIG(MoveFileW)
 ORIG(MoveFileExA) ORIG(MoveFileExW)
-ORIG(CopyFileA) ORIG(CopyFileW) ORIG(ReadFile)
+ORIG(CopyFileA) ORIG(CopyFileW) ORIG(ReadFile) ORIG(GetOverlappedResult)
 ORIG(SetFilePointer) ORIG(SetFilePointerEx) ORIG(GetFileSize) ORIG(GetFileSizeEx)
 ORIG(GetFileInformationByHandle) ORIG(CloseHandle)
 ORIG(CreateFileMappingA) ORIG(CreateFileMappingW) ORIG(MapViewOfFile) ORIG(MapViewOfFileEx) ORIG(UnmapViewOfFile)
@@ -170,13 +170,6 @@ void Log(const wchar_t* fmt, ...) {
     LeaveCriticalSection(&g_logLock);
 }
 
-// A CRT invalid-parameter call aborts the game with __fastfail (0xC0000409) and WER points at our DLL.
-// Log the expression/function/file/line so the cause is visible, then return (the CRT call then fails).
-void __cdecl OnInvalidParameter(const wchar_t* expr, const wchar_t* fn, const wchar_t* file, unsigned int line, uintptr_t) {
-    Log(L"CRT invalid parameter: expr=%s fn=%s file=%s line=%u",
-        expr ? expr : L"(null)", fn ? fn : L"(null)", file ? file : L"(null)", line);
-}
-
 // Redirect lines are logged once per (function, path): the engine re-reads the same cfg files often.
 void LogOnce(const wchar_t* fn, const std::wstring& from, const std::wstring& to) {
     static std::unordered_set<std::wstring> seen;
@@ -224,7 +217,7 @@ bool MapGameRel(const std::wstring& rel, std::wstring& out) {
 
 // Core decision. Returns true if the call must use 'out' instead of the original path.
 // Sets 'deny' if the call must fail with ERROR_ACCESS_DENIED.
-bool MapPath(const std::wstring& full, Op op, std::wstring& out, bool& deny) {
+bool MapPathImpl(const std::wstring& full, Op op, std::wstring& out, bool& deny) {
     deny = false;
     bool inGame = StartsWithI(full, g.gamedir);
     bool inSteam = !inGame && StartsWithI(full, g.steamdir);
@@ -339,6 +332,21 @@ bool MapPath(const std::wstring& full, Op op, std::wstring& out, bool& deny) {
         return false;
     }
     return false;
+}
+
+// No C++ exception may escape a file API hook into the game or the Windows loader.
+bool MapPath(const std::wstring& full, Op op, std::wstring& out, bool& deny) {
+    try {
+        return MapPathImpl(full, op, out, deny);
+    } catch (const std::exception& e) {
+        Log(L"MapPath exception (%S) op=%d path=%s", e.what(), (int)op, full.c_str());
+        deny = false;
+        return false;
+    } catch (...) {
+        Log(L"MapPath unknown exception op=%d path=%s", (int)op, full.c_str());
+        deny = false;
+        return false;
+    }
 }
 
 // Resolve a wide path; logs every redirect/deny. 'fn' is the API name for the log.
@@ -780,6 +788,15 @@ BOOL WINAPI H_ReadFile(HANDLE h, LPVOID buf, DWORD n, LPDWORD got, LPOVERLAPPED 
     }
     return o_ReadFile(h, buf, n, got, ov);
 }
+BOOL WINAPI H_GetOverlappedResult(HANDLE h, LPOVERLAPPED ov, LPDWORD got, BOOL wait) {
+    if (VfsIsHandle(h)) {
+        // Our ReadFile completes immediately and fills ov->InternalHigh with the byte count.
+        if (!ov || !got) { SetLastError(ERROR_INVALID_PARAMETER); return FALSE; }
+        *got = (DWORD)ov->InternalHigh;
+        return TRUE;
+    }
+    return o_GetOverlappedResult(h, ov, got, wait);
+}
 DWORD WINAPI H_SetFilePointer(HANDLE h, LONG dist, PLONG high, DWORD method) {
     if (VfsIsHandle(h)) {
         int64_t d = (int64_t)dist;
@@ -942,7 +959,7 @@ Hook g_hooks[] = {
     H(SetFileAttributesA), H(SetFileAttributesW),
     H(FindFirstFileA), H(FindFirstFileW), H(FindFirstFileExA), H(FindFirstFileExW),
     H(FindNextFileA), H(FindNextFileW), H(FindClose),
-    H(ReadFile), H(SetFilePointer), H(SetFilePointerEx), H(GetFileSize), H(GetFileSizeEx),
+    H(ReadFile), H(GetOverlappedResult), H(SetFilePointer), H(SetFilePointerEx), H(GetFileSize), H(GetFileSizeEx),
     H(GetFileInformationByHandle), H(CloseHandle),
     H(CreateFileMappingA), H(CreateFileMappingW), H(MapViewOfFile), H(MapViewOfFileEx), H(UnmapViewOfFile),
     H(DeleteFileA), H(DeleteFileW), H(RemoveDirectoryA), H(RemoveDirectoryW),
@@ -1277,6 +1294,13 @@ HANDLE VfsLogHandle() { return g_log; }
 extern "C" __declspec(dllexport) int L4D2ModRedirectIsActive() { return g_active ? 1 : 0; }
 
 BOOL APIENTRY DllMain(HMODULE h, DWORD reason, LPVOID) {
+    if (reason == DLL_PROCESS_DETACH) {
+        // The static C++ state of this DLL is destroyed on detach while other DLLs (gdi32full, the engine)
+        // may still call our hooks during process teardown. Stop serving and pass everything through.
+        g_active = false;
+        l4d2vfs::VfsShutdown();
+        return TRUE;
+    }
     if (reason != DLL_PROCESS_ATTACH) return TRUE;
     g_self = h;
     DisableThreadLibraryCalls(h);
@@ -1285,7 +1309,6 @@ BOOL APIENTRY DllMain(HMODULE h, DWORD reason, LPVOID) {
     if (!LoadConfig()) return FALSE;
     InitializeCriticalSection(&g_logLock);
     InitializeCriticalSection(&g_patchLock);
-    _set_invalid_parameter_handler(OnInvalidParameter);
     std::wstring logPath = g.logs + L"redirect.log";   // logs\ is created by the launcher
     g_log = CreateFileW(logPath.c_str(), FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
                           OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);

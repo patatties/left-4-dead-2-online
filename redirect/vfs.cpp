@@ -319,6 +319,7 @@ bool IsDirVirtual(const std::wstring& relLower) { return relLower.empty() || g_d
 } // namespace
 
 bool VfsActive() { return g_active; }
+void VfsShutdown() { g_active = false; }
 
 bool VfsInit(const std::wstring& gameRoot, const std::wstring& repackExe, const std::wstring& overlayRoot) {
     if (repackExe.empty() || gameRoot.empty()) return false;
@@ -580,10 +581,14 @@ bool VfsReadAt(HANDLE h, uint64_t off, void* buf, DWORD n, DWORD* got) {
     std::lock_guard<std::recursive_mutex> lk(g_mx);
     auto it = g_files.find(h);
     if (it == g_files.end()) return false;
-    const Entry* e = it->second.e;
+    VFile& f = it->second;
+    const Entry* e = f.e;
     uint64_t avail = off < e->size ? e->size - off : 0;
     DWORD k = (DWORD)std::min<uint64_t>(n, avail);
     bool ok = k == 0 || ReadEntryAt(e, off, buf, k);
+    // A real handle opened without FILE_FLAG_OVERLAPPED updates its file pointer on an overlapped-style
+    // read to offset+bytes (tested on Windows). The engine mixes positional reads with sequential ones.
+    if (ok) f.pos = off + k;
     if (got) *got = ok ? k : 0;
     if (!ok) SetLastError(ERROR_READ_FAULT);
     return ok;
@@ -654,9 +659,11 @@ bool VfsMapView(HANDLE hMap, uint64_t off, uint64_t bytes, void** outPtr) {
         uint64_t aligned = binOff & ~(uint64_t)(64 * 1024 - 1);
         uint64_t delta = binOff - aligned;
         SIZE_T viewLen = (SIZE_T)(delta + n);
-        HANDLE rm = pCreateFileMappingW(b.h, nullptr, PAGE_READONLY, (DWORD)(aligned >> 32), (DWORD)(aligned & 0xFFFFFFFF), nullptr);
+        // CreateFileMapping's last two size arguments are the maximum size (0 = whole file); the offset
+        // goes to MapViewOfFile (must be 64 KiB aligned).
+        HANDLE rm = pCreateFileMappingW(b.h, nullptr, PAGE_READONLY, 0, 0, nullptr);
         if (rm) {
-            void* base = pMapViewOfFile(rm, FILE_MAP_READ, 0, 0, viewLen);
+            void* base = pMapViewOfFile(rm, FILE_MAP_READ, (DWORD)(aligned >> 32), (DWORD)(aligned & 0xFFFFFFFF), viewLen);
             if (base) {
                 void* ptr = (uint8_t*)base + delta;
                 g_views[ptr] = VView{true, base, rm, ptr};
@@ -788,14 +795,17 @@ bool VfsFindNext(HANDLE h, WIN32_FIND_DATAW* out) {
     return true;
 }
 bool VfsIsMapHandle(HANDLE h) {
+    if (!g_active) return false;
     std::lock_guard<std::recursive_mutex> lk(g_mx);
     return g_maps.count(h) != 0;
 }
 bool VfsIsFindHandle(HANDLE h) {
+    if (!g_active) return false;
     std::lock_guard<std::recursive_mutex> lk(g_mx);
     return g_finds.count(h) != 0;
 }
 bool VfsFindClose(HANDLE h) {
+    if (!g_active) return false;
     std::lock_guard<std::recursive_mutex> lk(g_mx);
     auto it = g_finds.find(h);
     if (it == g_finds.end()) return false;
