@@ -19,6 +19,7 @@ bool VfsExists(const wchar_t* path);                               // archive fi
 bool VfsMaterialize(const wchar_t* path, const std::wstring& dst); // copy an archive file to dst
 bool VfsIsHandle(HANDLE h);
 bool VfsRead(HANDLE h, void* buf, DWORD n, DWORD* got);
+bool VfsReadAt(HANDLE h, uint64_t off, void* buf, DWORD n, DWORD* got);   // positional read (OVERLAPPED), keeps the file pointer
 bool VfsSeek(HANDLE h, int64_t dist, DWORD method, int64_t* newPos);
 bool VfsSize(HANDLE h, uint64_t* size);
 bool VfsInfo(HANDLE h, BY_HANDLE_FILE_INFORMATION* info);

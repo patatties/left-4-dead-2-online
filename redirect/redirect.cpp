@@ -670,9 +670,22 @@ BOOL WINAPI H_CloseHandle(HANDLE h) {
 }
 BOOL WINAPI H_ReadFile(HANDLE h, LPVOID buf, DWORD n, LPDWORD got, LPOVERLAPPED ov) {
     if (VfsIsHandle(h)) {
-        if (ov) Log(L"vfs: ReadFile with OVERLAPPED on a virtual file (served synchronously)");
         DWORD g = 0;
-        BOOL ok = VfsRead(h, buf, n, &g) ? TRUE : FALSE;
+        BOOL ok;
+        if (ov) {
+            // Positional read: the engine reads VPK archives with an OVERLAPPED offset. Serve it at
+            // that offset without moving the file pointer (the handle is synchronous, like the API
+            // allows for a handle opened without FILE_FLAG_OVERLAPPED).
+            uint64_t off = ((uint64_t)(DWORD)ov->OffsetHigh << 32) | (DWORD)ov->Offset;
+            ok = VfsReadAt(h, off, buf, n, &g) ? TRUE : FALSE;
+            if (ok) {
+                ov->Internal = 0;
+                ov->InternalHigh = g;
+                if (ov->hEvent) SetEvent(ov->hEvent);   // engine may wait on the event (overlapped I/O style)
+            }
+        } else {
+            ok = VfsRead(h, buf, n, &g) ? TRUE : FALSE;
+        }
         if (got) *got = g;
         return ok;
     }

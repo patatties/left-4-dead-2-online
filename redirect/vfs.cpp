@@ -576,6 +576,18 @@ bool VfsRead(HANDLE h, void* buf, DWORD n, DWORD* got) {
     if (!ok) SetLastError(ERROR_READ_FAULT);
     return ok;
 }
+bool VfsReadAt(HANDLE h, uint64_t off, void* buf, DWORD n, DWORD* got) {
+    std::lock_guard<std::recursive_mutex> lk(g_mx);
+    auto it = g_files.find(h);
+    if (it == g_files.end()) return false;
+    const Entry* e = it->second.e;
+    uint64_t avail = off < e->size ? e->size - off : 0;
+    DWORD k = (DWORD)std::min<uint64_t>(n, avail);
+    bool ok = k == 0 || ReadEntryAt(e, off, buf, k);
+    if (got) *got = ok ? k : 0;
+    if (!ok) SetLastError(ERROR_READ_FAULT);
+    return ok;
+}
 bool VfsSeek(HANDLE h, int64_t dist, DWORD method, int64_t* newPos) {
     std::lock_guard<std::recursive_mutex> lk(g_mx);
     auto it = g_files.find(h);
