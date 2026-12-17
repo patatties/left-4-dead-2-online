@@ -967,10 +967,12 @@ static const VanillaEntry* FindVanillaEntry(const std::wstring& rel) {
 // Reads n bytes of an archived file (used for the display-overlay source files).
 static bool ReadVanillaRange(const std::wstring& rel, unsigned long long off, void* buf, size_t n) {
     const VanillaEntry* e = FindVanillaEntry(rel);
-    if (!e || off + n > e->size) return false;
+    if (!e || off + n > e->size) { Log(L"overlay source: %s not in the index (%llu+%zu)", rel.c_str(), off, n); return false; }
     PartReader r;
-    if (!r.Open()) return false;
-    return r.Read(e->offset + off, buf, n);
+    if (!r.Open()) { Log(L"overlay source: cannot open bins"); return false; }
+    bool ok = r.Read(e->offset + off, buf, n);
+    if (!ok) Log(L"overlay source: read failed %s (%llu+%zu)", rel.c_str(), off, n);
+    return ok;
 }
 static bool ReadVanillaFileAll(const std::wstring& rel, std::string& out) {
     const VanillaEntry* e = FindVanillaEntry(rel);
@@ -984,7 +986,8 @@ static bool ReadVanillaFileAll(const std::wstring& rel, std::string& out) {
 static bool ReadFromVpk(const std::wstring& vpkRel, const std::string& wantLower, std::string& out) {
     std::string dir;
     if (!ReadVanillaFileAll(vpkRel, dir) || dir.size() < 12) return false;
-    auto b16 = [&](size_t o) -> unsigned { return dir[o] | ((unsigned)(unsigned char)dir[o + 1] << 8); };
+    Log(L"overlay source: scanning %s (%zu bytes) for %S", vpkRel.c_str(), dir.size(), wantLower.c_str());
+    auto b16 = [&](size_t o) -> unsigned { return (unsigned)(unsigned char)dir[o] | ((unsigned)(unsigned char)dir[o + 1] << 8); };
     auto b32 = [&](size_t o) -> unsigned {
         return (unsigned)(unsigned char)dir[o] | ((unsigned)(unsigned char)dir[o + 1] << 8) |
                ((unsigned)(unsigned char)dir[o + 2] << 16) | ((unsigned)(unsigned char)dir[o + 3] << 24);
@@ -1018,6 +1021,7 @@ static bool ReadFromVpk(const std::wstring& vpkRel, const std::string& wantLower
                 std::string full = (path == " " ? "" : path + "/") + (name == " " ? "" : name) + (ext == " " ? "" : "." + ext);
                 for (auto& c : full) c = (char)tolower((unsigned char)c);
                 if (full == wantLower) {
+                    Log(L"overlay source: found %S in %s (preload %u, archive %04x, offset %u, len %u)", wantLower.c_str(), vpkRel.c_str(), preload, arch, off, len);
                     out.clear();
                     if (preload) {
                         if (p + preload > end) return false;
