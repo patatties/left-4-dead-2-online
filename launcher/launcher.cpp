@@ -782,6 +782,7 @@ struct Vanilla {
     unsigned long long partSize = 0, indexOffset = 0, indexSize = 0, files = 0, bytes = 0, format = 0;
     bool singlePart = false;     // every file wholly inside one .bin part (needed for the VFS / direct mapping)
     std::vector<VanillaPart> parts;
+    std::vector<unsigned long long> starts;   // logical stream offset of each .bin part (cumulative sizes)
     std::vector<VanillaEntry> entries;
 } V;
 
@@ -815,6 +816,7 @@ static bool ParseVanillaRef(std::wstring& err) {
         err = L"vanilla reference is incomplete"; return false;
     }
     unsigned long long total = 0;
+    V.starts.clear();
     for (size_t i = 0; i < parts->arr.size(); ++i) {
         const upd::Json* s = parts->arr[i].get("size");
         VanillaPart p; p.path = BinName(i); p.size = s && s->type == upd::Json::Num ? (unsigned long long)s->num : 0;
@@ -824,6 +826,7 @@ static bool ParseVanillaRef(std::wstring& err) {
             p.sha = sh ? upd::lower(sh->as_string()) : std::string();
             if (p.sha.size() != 64) { err = L"vanilla reference has no part checksums"; return false; }
         }
+        V.starts.push_back(total);
         total += p.size;
         V.parts.push_back(p);
     }
@@ -887,9 +890,10 @@ struct PartReader {
     bool Read(unsigned long long off, void* buf, size_t n) {
         char* d = (char*)buf;
         while (n) {
-            size_t i = (size_t)(off / V.partSize);
-            unsigned long long in = off % V.partSize;
-            if (i >= h.size() || in >= V.parts[i].size) return false;
+            size_t i = 0;
+            while (i < h.size() && !(off >= V.starts[i] && off < V.starts[i] + V.parts[i].size)) ++i;
+            if (i >= h.size()) return false;
+            unsigned long long in = off - V.starts[i];
             DWORD chunk = (DWORD)std::min<unsigned long long>(n, V.parts[i].size - in);
             unsigned long long fo = sizeof(L4D2RepackBinHeader) + in;
             OVERLAPPED ov{}; ov.Offset = (DWORD)fo; ov.OffsetHigh = (DWORD)(fo >> 32);

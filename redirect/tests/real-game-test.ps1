@@ -61,7 +61,8 @@ function SteamListing { Get-ChildItem -Recurse -File -Force $steamDir | ForEach-
 Write-Host 'baseline Steam folder...'
 $before = SteamListing
 $before | Set-Content "$Out\steam-before.txt"
-& reg export 'HKCU\Software\Valve\Source' "$Out\reg-before.reg" /y 2>$null | Out-Null
+try { & reg export 'HKCU\Software\Valve\Source' "$Out\reg-before.reg" /y 2>$null | Out-Null } catch {}
+if (-not (Test-Path "$Out\reg-before.reg")) { [IO.File]::WriteAllText("$Out\reg-before.reg", "") }
 
 $docs = if ($Documents) { New-Item -ItemType Directory -Force $Documents | Out-Null; (Resolve-Path $Documents).Path } else { [Environment]::GetFolderPath('MyDocuments') }
 $root = Join-Path $docs 'My Games\Left 4 Dead 2'
@@ -138,7 +139,8 @@ $after = SteamListing
 $after | Set-Content "$Out\steam-after.txt"
 $diff = Compare-Object $before $after
 $diff | ForEach-Object { "$($_.SideIndicator) $($_.InputObject)" } | Set-Content "$Out\steam-diff.txt"
-& reg export 'HKCU\Software\Valve\Source' "$Out\reg-after.reg" /y 2>$null | Out-Null
+try { & reg export 'HKCU\Software\Valve\Source' "$Out\reg-after.reg" /y 2>$null | Out-Null } catch {}
+if (-not (Test-Path "$Out\reg-after.reg")) { [IO.File]::WriteAllText("$Out\reg-after.reg", "") }
 foreach ($f in 'launcher.log', 'redirect.log') { if (Test-Path "$root\logs\$f") { Copy-Item "$root\logs\$f" $Out -Force } }
 if (Test-Path "$root\config\registry.txt") { Copy-Item "$root\config\registry.txt" $Out -Force }
 if (Test-Path "$root\saves\screenshots") { Get-ChildItem "$root\saves\screenshots" -File | Where-Object { $_.LastWriteTime -gt $t0 } | Copy-Item -Destination $Out -Force }
