@@ -4,7 +4,7 @@ A modernisation layer for Left 4 Dead 2, run through the TwoFly launcher.
 
 This repository holds only our own mod files. It contains **no** game files: you need your own copy of Left 4 Dead 2 from Steam (AppID 550).
 
-Status: early development, no playable release yet.
+Status: v0.1.3 — modern resolutions/ultrawide, Steam lobbies and LAN work; the private repack runs the vanilla game straight from its `.bin` parts via a virtual filesystem (nothing is unpacked).
 
 - Hooks and proxies only load when the game runs with `-insecure` (no VAC servers), which the launcher enforces.
 - Settings, logs and cache are stored in `Documents\My Games\Left 4 Dead 2\`.
@@ -45,6 +45,7 @@ The game always runs with `-insecure` (no VAC). What that means:
 - **Official and most community servers are VAC-secured and refuse you** while `-insecure` is on. In a lobby, *Official Dedicated* and *Best Available Dedicated* will not work; use *Local Server*. In the server browser only servers without the VAC shield can be joined (filter *Anti-cheat: not secure*).
 - **LAN:** start with `lan=1` (or `--lan`), host a game, and let the others type `connect <host LAN IP>` in the console (enable the console under Options > Keyboard/Mouse). The *Lan* tab of the server browser lists dedicated LAN servers only; a game hosted from the menu or with `map` does not show up there.
 - Steam must be running: Left 4 Dead 2 needs it for the licence, also for LAN games.
+- **Firewall (repack):** the repack starts `left4dead2.exe` from `%TEMP%\Left 4 Dead 2\`, so the existing Windows Firewall rule for the Steam path does not apply. When you host on LAN or use `connect <ip>`, allow the Windows Firewall prompt for `left4dead2.exe` (or add a rule yourself). Steam lobbies use Steam's connection/relay, so they normally need no rule.
 - Server-side files of a game you host (`banned_user.cfg`, `banned_ip.cfg`, `listenserver.cfg`, `server.cfg`) live in `config\cfg\`, server logs (`log on`) in `logs\game\`, the server browser's favourites and history in `config\platform\serverbrowser.vdf`. Maps and other content downloaded from servers go to `cache\game\left4dead2\`.
 
 The launcher also accepts a game folder packed next to it (`<name>.bin`, `<name>.bin.001`, ...). That format exists only for private, local builds; such packs are never published here.

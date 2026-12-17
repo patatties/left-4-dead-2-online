@@ -2,7 +2,7 @@
   "id": "left-4-dead-2",
   "title": "Left 4 Dead 2",
   "type": "mod",
-  "version": "0.1.2",
+  "version": "0.1.3",
   "requires_vanilla": {
     "steam_buildid": "26770911",
     "files": ["left4dead2.exe", "bin/engine.dll", "left4dead2/bin/client.dll"],
