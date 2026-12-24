@@ -57,7 +57,7 @@ Joining by IP address works on a normal LAN and on a virtual LAN such as Radmin 
 3. **The others:** type `connect <host IP>:27015` in the console.
 
 - Every player uses their own Steam account. The host's game checks each player with Steam, so a second PC with the same account is refused (`STEAM validation rejected`).
-- Anyone who can reach UDP port 27015 on your PC can join. Set a password with `sv_password <word>` before `map`; the others type `password <word>` before `connect`.
+- Anyone who can reach UDP port 27015 on your PC can join. To keep others out, type `sv_password <word>` in the console; the game then asks everyone who joins for it.
 - **LAN without internet:** if players are refused with `No Steam logon`, the host types `sv_lan 1` before `map`. The game then skips the Steam check, but only accepts normal LAN addresses (`10.x`, `172.16.x` to `172.31.x`, `192.168.x`), not Radmin VPN.
 - The *Lan* tab of the server browser lists dedicated LAN servers only; a game you host with `map` does not show up there.
 
