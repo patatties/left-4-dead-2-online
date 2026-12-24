@@ -4,7 +4,7 @@ A modernisation layer for Left 4 Dead 2, run through the TwoFly launcher.
 
 This repository holds only our own mod files. It contains **no** game files: you need your own copy of Left 4 Dead 2 from Steam (AppID 550).
 
-Status: v0.1.4 — modern resolutions/ultrawide, Steam lobbies and LAN work; the private repack runs the vanilla game straight from its `.bin` parts via a virtual filesystem (nothing is unpacked).
+Status: v0.2.0 — modern resolutions/ultrawide, Steam lobbies and LAN work; the launcher starts Steam when needed; the private repack runs the vanilla game straight from its `.bin` parts via a virtual filesystem (nothing is unpacked).
 
 - Hooks and proxies only load when the game runs with `-insecure` (no VAC servers), which the launcher enforces.
 - Settings, logs and cache are stored in `Documents\My Games\Left 4 Dead 2\`.
@@ -21,12 +21,12 @@ Status: v0.1.4 — modern resolutions/ultrawide, Steam lobbies and LAN work; the
 | `fps_max` | `0` | frame cap passed on every start (`+fps_max`); 0 = uncapped |
 | `vpk_association` | `0` | `0`: the game never asks to register `.vpk` addon files (`+cl_ignore_vpk_assocation 1`). `1`: vanilla behaviour, the main menu runs `bin\addoninstaller.exe /register` as administrator, which shows a Windows UAC prompt. |
 | `hud_safe_zone` | `16:9` | `16:9`: on screens wider than 16:9 (21:9, 32:9) the HUD (team status, weapons, health, kill feed, chat, ...) is kept inside a centred 16:9 zone instead of the screen edges. The launcher decides per start from `-w`/`-h`, then the saved resolution in `video.txt`, then the desktop. `off`: vanilla HUD. |
-| `lan` | `0` | `1`: games you host are for the local network only (`+sv_lan 1`: no Steam authentication, only local class-C addresses) and others may join with `connect <your LAN IP>` in the console (`+sv_allow_lobby_connect_only 0`). Leave at `0` for playing over the internet. |
+| `lan` | `0` | No longer needed: a game you host with `map` can be joined with `connect <your IP>` with either value (see [LAN and Radmin VPN](#lan-and-radmin-vpn)). `1` only adds `+sv_allow_lobby_connect_only 0`. Up to v0.1.4 it also set `sv_lan 1`, which refused players on Radmin VPN. |
 | `extra_args` | empty | extra game arguments; `-secure` and `-game` are refused |
 
 ## Launcher options
 
-The Steam client must be running with an account that owns Left 4 Dead 2; the launcher never starts Steam itself and says so when it is missing.
+Left 4 Dead 2 needs the Steam client, logged in with an account that owns the game. If Steam is not running, the launcher starts it in the background (`steam.exe -silent`) and starts the game as soon as you are logged in. It waits up to two minutes; if Steam asks you to log in, do that and the game follows. If Steam already runs without a login, it waits one minute. After that, or when Steam is not installed, it tells you what to do and stops with exit code 11. If Steam already runs and you are logged in, nothing extra happens. Steam stays open after the game. `--dry-run` and `--update-only` never start Steam.
 
 | Option | Meaning |
 |---|---|
@@ -35,7 +35,7 @@ The Steam client must be running with an account that owns Left 4 Dead 2; the la
 | `--verify-vanilla` | packed builds only: re-check every game file (`cache\vanilla\` in old unpacked packs) or every `.bin` file's SHA-256 (VFS packs) and repair / report damaged ones |
 | `--dry-run` | resolve everything and log the game command line, do not start |
 | `--window=...`, `--renderer=...` | override `launcher.ini` for this start |
-| `--lan`, `--lan=0` | override `lan` in `launcher.ini` for this start |
+| `--lan`, `--lan=0` | override `lan` in `launcher.ini` for this start (no longer needed) |
 
 ## Multiplayer
 
@@ -43,10 +43,23 @@ The game always runs with `-insecure` (no VAC). What that means:
 
 - **Friends and lobbies work as usual.** *Play Campaign > Play With Friends > Create New Campaign Lobby*, choose **Server Type: Local Server**, then *Invite Friends* (Steam overlay) or let friends join through Steam. Your game hosts a listen server; Steam connects your friends to it, also through NAT/relay, so no port forwarding is needed. An insecure server accepts normal (secure) clients, so friends should not need this mod; a friend who runs the mod can join you as well.
 - **Official and most community servers are VAC-secured and refuse you** while `-insecure` is on. In a lobby, *Official Dedicated* and *Best Available Dedicated* will not work; use *Local Server*. In the server browser only servers without the VAC shield can be joined (filter *Anti-cheat: not secure*).
-- **LAN:** start with `lan=1` (or `--lan`), host a game, and let the others type `connect <host LAN IP>` in the console (enable the console under Options > Keyboard/Mouse). The *Lan* tab of the server browser lists dedicated LAN servers only; a game hosted from the menu or with `map` does not show up there.
-- Steam must be running: Left 4 Dead 2 needs it for the licence, also for LAN games.
-- **Firewall (repack):** the repack starts `left4dead2.exe` from `%TEMP%\Left 4 Dead 2\`, so the existing Windows Firewall rule for the Steam path does not apply. When you host on LAN or use `connect <ip>`, allow the Windows Firewall prompt for `left4dead2.exe` (or add a rule yourself). Steam lobbies use Steam's connection/relay, so they normally need no rule.
+- **LAN and Radmin VPN:** see below.
+- Every player needs Steam and their own copy of Left 4 Dead 2, also for LAN games.
+- **Firewall (repack):** the repack starts `left4dead2.exe` from `%TEMP%\Left 4 Dead 2\`, so the existing Windows Firewall rule for the Steam path does not apply. When you host on LAN or Radmin VPN, allow the Windows Firewall prompt for `left4dead2.exe` (or add a rule yourself), for private and public networks: Windows usually treats a VPN adapter as public. Steam lobbies use Steam's connection/relay, so they normally need no rule.
 - Server-side files of a game you host (`banned_user.cfg`, `banned_ip.cfg`, `listenserver.cfg`, `server.cfg`) live in `config\cfg\`, server logs (`log on`) in `logs\game\`, the server browser's favourites and history in `config\platform\serverbrowser.vdf`. Maps and other content downloaded from servers go to `cache\game\left4dead2\`.
+
+### LAN and Radmin VPN
+
+Joining by IP address works on a normal LAN and on a virtual LAN such as Radmin VPN (addresses starting with `26.`). Everyone first enables the console once: *Options > Keyboard/Mouse > Developer Console*.
+
+1. **Host:** open the console in the main menu and type `map c1m1_hotel coop` (or another map and mode). Do not host through a lobby for this: a lobby game only lets lobby members in.
+2. **Host:** give the others your IP address. On Radmin VPN that is the `26.x.x.x` address in the Radmin window; the address that `status` shows is the one of your normal network.
+3. **The others:** type `connect <host IP>:27015` in the console.
+
+- Every player uses their own Steam account. The host's game checks each player with Steam, so a second PC with the same account is refused (`STEAM validation rejected`).
+- Anyone who can reach UDP port 27015 on your PC can join. Set a password with `sv_password <word>` before `map`; the others type `password <word>` before `connect`.
+- **LAN without internet:** if players are refused with `No Steam logon`, the host types `sv_lan 1` before `map`. The game then skips the Steam check, but only accepts normal LAN addresses (`10.x`, `172.16.x` to `172.31.x`, `192.168.x`), not Radmin VPN.
+- The *Lan* tab of the server browser lists dedicated LAN servers only; a game you host with `map` does not show up there.
 
 The launcher also accepts a game folder packed next to it (`<name>.bin`, `<name>.bin.001`, ...). That format exists only for private, local builds; such packs are never published here.
 

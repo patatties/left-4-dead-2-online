@@ -278,7 +278,7 @@ static void PrintHelp() {
     Log(L"  --update-api <url> tests only (with --test): use a local mock of the GitHub API");
     Log(L"  --renderer=vulkan|dx9            override config\\launcher.ini");
     Log(L"  --window=borderless|windowed|fullscreen|game");
-    Log(L"  --lan, --lan=0|1   let others join your game with 'connect <your IP>' (LAN, Radmin VPN)");
+    Log(L"  --lan, --lan=0|1   kept for old shortcuts; joining by IP works without it (see README, Multiplayer)");
     Log(L"  --steam-dir <dir>  Left 4 Dead 2 install dir (default: found via Steam)");
     Log(L"  --documents <dir>  replace the Documents folder (tests only)");
     Log(L"  --target <exe>     start this exe instead of left4dead2.exe (tests only)");
@@ -362,8 +362,8 @@ static void LoadLauncherConfig() {
             "; hud_safe_zone: 16:9 = on screens wider than 16:9 keep the HUD in a centred 16:9 zone\r\n"
             ";   (default); off = vanilla HUD at the screen edges\r\n"
             "hud_safe_zone=16:9\r\n"
-            "; lan: 1 = others may join a game you host with 'connect <your IP>' in the console, on your\r\n"
-            ";   LAN or over a virtual LAN such as Radmin VPN; 0 = only through a Steam lobby (default)\r\n"
+            "; lan: no longer needed. A game you host with 'map' in the console can be joined with\r\n"
+            ";   'connect <your IP>' on a LAN or a virtual LAN (Radmin VPN), with 0 (default) and with 1\r\n"
             "lan=0\r\n"
             "; extra game arguments, e.g. -console\r\n"
             "extra_args=\r\n";
@@ -1872,10 +1872,10 @@ static bool BuildCommandLine(std::wstring& cmdline) {
     // prompt that blocks the game until answered. Off by default (launcher.ini vpk_association=1 = vanilla).
     // Tests always keep it off.
     if (opt.test || cfg.vpkAssoc != L"1") { args.push_back(L"+cl_ignore_vpk_assocation"); args.push_back(L"1"); }
-    // Multiplayer: nothing is needed for Steam lobbies (Play With Friends / invites); the engine
-    // defaults are right. lan=1 lets players join with "connect <ip>", which the default
-    // sv_allow_lobby_connect_only 1 refuses. Not sv_lan 1: with that the engine only accepts private
-    // addresses (10/8, 172.16/12, 192.168/16) or the host's own class B, so it rejects Radmin VPN (26/8).
+    // Multiplayer: the engine defaults are right for Steam lobbies and for a game hosted with "map" that
+    // others join with "connect <ip>" (engine.dll 10097: sv_allow_lobby_connect_only only counts on a
+    // dedicated server). lan=1 used to add sv_lan 1; with that the engine only accepts private addresses
+    // (10/8, 172.16/12, 192.168/16) or the host's own first two bytes, so it rejects Radmin VPN (26/8).
     if (cfg.lan == L"1") {
         for (auto* a : { L"+sv_allow_lobby_connect_only", L"0" }) args.push_back(a);
         Log(L"lan=1: others may join with connect <ip> (LAN or virtual LAN)");
