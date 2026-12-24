@@ -5,7 +5,7 @@
   Sends NO input to the desktop: the in-game test hook (launcher --test) posts messages
   to the game's own window only. Stops only the processes it started.
 
-  Steps: Steam must already run (never started here) -> baseline of the Steam folder
+  Steps: Steam must already run (with -SteamOff: must not run, the launcher starts it) -> baseline of the Steam folder
   (path|size|mtime of every file) and of HKCU\Software\Valve\Source -> launcher --test ->
   PrintWindow screenshots of the game window -> close via the test hook -> compare.
 .PARAMETER Out        Output folder for screenshots, logs and diffs.
@@ -26,6 +26,8 @@ param(
   [switch]$StackDump,
   # Seconds to wait for the game process (a repack unpacks its game files first on the first start).
   [int]$StartTimeout = 120,
+  # Test the launcher's own Steam start: refuse to run while Steam runs. Steam keeps running afterwards.
+  [switch]$SteamOff,
   # Extra steps after the main-menu shots, each "seconds|console command" (seconds = wait before the
   # command). Each command runs exactly once (alias guard), e.g. "0|jpeg","5|map c1m1_hotel","90|jpeg".
   # "5|hook:key RETURN" or "5|hook:click 240 320" goes to the in-game test hook instead.
@@ -38,7 +40,10 @@ if (-not $Launcher) { $Launcher = "$repo\build\native\package\launcher\left-4-de
 $steamDir = 'C:\Program Files (x86)\Steam\steamapps\common\Left 4 Dead 2'
 New-Item -ItemType Directory -Force $Out | Out-Null
 
-if (-not (Get-Process steam -ErrorAction SilentlyContinue)) { Write-Host 'Steam is not running; not starting it. Abort.'; exit 3 }
+$steamPid = (Get-Process steam -ErrorAction SilentlyContinue | Select-Object -First 1).Id
+if (-not $SteamOff -and -not $steamPid) { Write-Host 'Steam is not running; not starting it. Abort.'; exit 3 }
+if ($SteamOff -and $steamPid) { Write-Host "-SteamOff: Steam is running (pid $steamPid). Stop it first (steam.exe -shutdown). Abort."; exit 3 }
+Write-Host "Steam pid before: $(if ($steamPid) { $steamPid } else { 'none' })"
 if (Get-Process left4dead2 -ErrorAction SilentlyContinue) { Write-Host 'left4dead2.exe already running. Abort.'; exit 3 }
 
 Add-Type -TypeDefinition @'
@@ -133,6 +138,7 @@ if (-not $gp.HasExited) { [IO.File]::WriteAllText($cmdCfg, "quit`r`n"); Write-Ho
 if (-not $gp.WaitForExit(30000)) { Add-Content $ctl 'close'; Write-Host 'requested close via test hook' }
 if (-not $gp.WaitForExit(15000)) { Write-Host "stopping own game pid $($gp.Id)"; Stop-Process -Id $gp.Id -Force; $closed = 'killed' } else { $closed = 'clean' }
 $lp.WaitForExit(30000) | Out-Null
+Write-Host "Steam pid after: $((Get-Process steam -ErrorAction SilentlyContinue).Id -join ',')"
 Write-Host "game ended ($closed), launcher exit $($lp.ExitCode), ran $([int]((Get-Date)-$t0).TotalSeconds) s"
 
 $after = SteamListing

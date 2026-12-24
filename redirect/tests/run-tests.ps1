@@ -14,7 +14,7 @@ if (-not $Build) { $Build = "$repo\build\native" }
 if (-not $Launcher) { $Launcher = "$Build\package\launcher\left-4-dead-2.exe" }
 if (-not $TestEnv) { $TestEnv = "$repo\build\testenv" }
 $fake = "$Build\tests\fakegame.exe"
-foreach ($f in $Launcher, $fake) { if (-not (Test-Path $f)) { throw "missing $f (build first)" } }
+foreach ($f in $Launcher, $fake, "$Build\tests\fakesteam.exe") { if (-not (Test-Path $f)) { throw "missing $f (build first)" } }
 
 if (Test-Path $TestEnv) { Remove-Item -Recurse -Force $TestEnv }
 $steam = "$TestEnv\steam\Left 4 Dead 2"
@@ -90,6 +90,87 @@ Check ($p.ExitCode -eq 0) 'redirect DLL refuses to load without launcher environ
 Check ((Run ($common + '--dry-run')) -eq 0) 'dry run exit 0'
 $log = Get-Content -Raw "$root\logs\launcher.log"
 Check (($log -notmatch ' -vulkan') -and ($log -match 'renderer=dx9')) 'renderer=dx9 from launcher.ini drops -vulkan'
+
+# 5. lan=1: direct connect allowed, and no sv_lan 1 (the engine would reject Radmin VPN addresses, 26.x)
+Check ($log -notmatch 'sv_lan|sv_allow_lobby_connect_only') 'lan=0 (default): no LAN cvars on the command line'
+Check ((Run ($common + @('--dry-run', '--lan'))) -eq 0) 'dry run --lan exit 0'
+$log = Get-Content -Raw "$root\logs\launcher.log"
+Check (($log -match '\+sv_allow_lobby_connect_only 0') -and ($log -notmatch '\+sv_lan')) '--lan: +sv_allow_lobby_connect_only 0 without sv_lan'
+
+# 6. Steam client: started when it is not running, then wait for the login. A stand-in steam.exe and a test key in
+#    HKCU (--test only); the real client and its registry values are not used.
+if (Get-Process left4dead2 -ErrorAction SilentlyContinue) { throw 'left4dead2.exe is running; close it first' }
+$sub = 'Software\l4d2mod-test-steam'; $key = "HKCU:\$sub"
+$steam2 = "$TestEnv\steam2\Left 4 Dead 2"; $fakeSteam = "$TestEnv\fakesteam\steam.exe"
+New-Item -ItemType Directory -Force (Split-Path $steam2), (Split-Path $fakeSteam) | Out-Null
+Copy-Item -Recurse $steam $steam2
+Copy-Item -Force $fake "$steam2\left4dead2.exe"; Copy-Item "$Build\tests\latedll.dll" $steam2
+Copy-Item "$Build\tests\fakesteam.exe" $fakeSteam
+$env:L4D2MOD_TEST_STEAM_KEY = $sub
+$docs2 = "$TestEnv\Documents2"; $log2 = "$docs2\My Games\Left 4 Dead 2\logs\launcher.log"
+$noTarget = @('--test', '--quiet', '--no-update', '--steam-dir', "`"$steam2`"", '--documents', "`"$docs2`"")
+# Not Start-Process -Wait: that also waits for the stand-in Steam, which outlives the launcher. Fresh state per run
+# (fakegame's own checks expect that).
+function RunSteam($extra) {
+  if (Test-Path $docs2) { Remove-Item -Recurse -Force $docs2 }
+  $p = Start-Process -FilePath $Launcher -ArgumentList ($noTarget + $extra) -PassThru -WindowStyle Hidden
+  [void]$p.Handle; [void]$p.WaitForExit(120000)
+  return $p.ExitCode
+}
+function StopFakeSteam { if (Test-Path $key) { Set-ItemProperty $key FakeStop 1 -Type DWord }; Get-Process steam -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq $fakeSteam } | ForEach-Object { [void]$_.WaitForExit(5000) } }
+function ResetFakeSteam($loginMs, $oldUser = 0) {
+  StopFakeSteam
+  Remove-Item -Recurse -Force $key -ErrorAction SilentlyContinue
+  New-Item -Force "$key\ActiveProcess" | Out-Null
+  Set-ItemProperty $key SteamExe ($fakeSteam -replace '\\', '/')      # Steam writes forward slashes
+  if ($null -ne $loginMs) { Set-ItemProperty $key FakeLoginDelay $loginMs -Type DWord }
+  Set-ItemProperty "$key\ActiveProcess" pid $(if ($oldUser) { 999999 } else { 0 }) -Type DWord
+  Set-ItemProperty "$key\ActiveProcess" ActiveUser $oldUser -Type DWord
+}
+function Starts { $v = (Get-ItemProperty $key).FakeStarts; if ($v) { $v } else { 0 } }
+function LauncherLog { Get-Content -Raw $log2 }
+try {
+  ResetFakeSteam 1500
+  foreach ($x in @(@('--target', "`"$fake`""), @('--dry-run'), @('--update-only'))) { [void](RunSteam $x) }
+  Check ((Starts) -eq 0) '--target, --dry-run and --update-only do not start Steam'
+
+  $code = RunSteam @(); $l = LauncherLog
+  Check ($code -eq 0) "Steam not running: started, game runs, exit 0 (got $code)"
+  Check (($l -match 'Steam not running: starting .*steam\.exe"? -silent') -and ($l -match 'Steam client running \(pid \d+\), user logged in \(waited')) 'log: start and wait'
+  Check (((Starts) -eq 1) -and ((Get-ItemProperty $key).FakeCmdLine -match ' -silent$')) 'one steam.exe -silent started'
+  Check ($null -ne (Get-Process steam -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq $fakeSteam })) 'Steam keeps running after the game exits'
+
+  $code = RunSteam @(); $l = LauncherLog
+  Check (($code -eq 0) -and ((Starts) -eq 1) -and ($l -match 'Steam client running \(pid \d+\), user logged in\r?\n')) 'Steam running: no second start, no wait'
+
+  ResetFakeSteam 3000 4321
+  $code = RunSteam @(); $l = LauncherLog
+  Check (($code -eq 0) -and ($l -match 'waited (\d+\.\d) s') -and ([double]::Parse($Matches[1], [Globalization.CultureInfo]::InvariantCulture) -ge 2.5)) 'old ActiveUser after a Steam crash is not taken for a login'
+
+  $env:L4D2MOD_TEST_STEAM_TIMEOUT = '3'
+  ResetFakeSteam $null
+  $code = RunSteam @(); $l = LauncherLog
+  Check (($code -eq 11) -and ($l -match 'no account is logged in')) "Steam started, nobody logs in: exit 11 (got $code)"
+  $code = RunSteam @(); $l = LauncherLog
+  Check (($code -eq 11) -and ((Starts) -eq 1) -and ($l -match 'no account logged in yet: waiting') -and ($l -match 'no account is logged in')) "Steam running, nobody logged in: exit 11, no second start (got $code)"
+
+  $env:L4D2MOD_TEST_STEAM_TIMEOUT = '6'
+  $first = Start-Process -FilePath $Launcher -ArgumentList $noTarget -PassThru -WindowStyle Hidden
+  [void]$first.Handle; Start-Sleep 2
+  $p = Start-Process -FilePath $Launcher -ArgumentList $noTarget -PassThru -WindowStyle Hidden
+  [void]$p.Handle; [void]$p.WaitForExit(20000); $code = $p.ExitCode
+  [void]$first.WaitForExit(20000)
+  Check (($code -eq 10) -and ($first.ExitCode -eq 11)) "second launcher while the first waits for Steam: exit 10 (got $code, first $($first.ExitCode))"
+
+  ResetFakeSteam $null
+  Set-ItemProperty $key SteamExe "$TestEnv\gone\steam.exe"
+  $code = RunSteam @(); $l = LauncherLog
+  Check (($code -eq 11) -and ($l -match 'steam\.exe was not found')) "no steam.exe: exit 11 (got $code)"
+} finally {
+  StopFakeSteam
+  Remove-Item -Recurse -Force $key -ErrorAction SilentlyContinue
+  Remove-Item Env:L4D2MOD_TEST_STEAM_KEY, Env:L4D2MOD_TEST_STEAM_TIMEOUT -ErrorAction SilentlyContinue
+}
 
 Write-Host ""
 if ($fails) { Write-Host "$fails test(s) FAILED" -ForegroundColor Red; exit 1 }

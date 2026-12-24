@@ -7,7 +7,7 @@
 //      otherwise the folder above this exe (mod package / build\package).
 //      Repack with vanilla part (container v2): check the .bin files next to the exe.
 //   3. Updater (RunUpdater -> l4d2upd_run from mod\updater, linked in), then mod-file check.
-//   4. Steam client must run. Game root: the Steam install of L4D2 (registry + libraryfolders.vdf),
+//   4. Steam client: started with -silent when it is not running, then wait for the login. Game root: the Steam install of L4D2 (registry + libraryfolders.vdf),
 //      read-only; or, for a repack with vanilla part, its copy unpacked to cache\vanilla\<buildid>\.
 //   5. Build the -game dir (cache\game\left4dead2) with display\tools\Build-DisplayOverlay.ps1.
 //   6. Start left4dead2.exe SUSPENDED with -insecure -game <dir> ..., inject
@@ -137,6 +137,7 @@ static void OpenLogFile() {
     }
 }
 
+static int g_failCode = EXIT_SETUP;   // code of the last Fail()
 // Fatal error: log, and show a message box only in interactive use (never in --test/--quiet/--dry-run).
 static int Fail(int code, const wchar_t* fmt, ...) {
     wchar_t buf[2048];
@@ -144,6 +145,7 @@ static int Fail(int code, const wchar_t* fmt, ...) {
     _vsnwprintf_s(buf, _TRUNCATE, fmt, ap);
     va_end(ap);
     Log(L"ERROR (%d): %s", code, buf);
+    g_failCode = code;
     if (!opt.quiet && !opt.test && !opt.dryRun && !g_console)
         MessageBoxW(nullptr, buf, kTitle, MB_OK | MB_ICONERROR);
     return code;
@@ -276,7 +278,7 @@ static void PrintHelp() {
     Log(L"  --update-api <url> tests only (with --test): use a local mock of the GitHub API");
     Log(L"  --renderer=vulkan|dx9            override config\\launcher.ini");
     Log(L"  --window=borderless|windowed|fullscreen|game");
-    Log(L"  --lan, --lan=0|1   host for the local network only (sv_lan 1, direct connect by IP allowed)");
+    Log(L"  --lan, --lan=0|1   let others join your game with 'connect <your IP>' (LAN, Radmin VPN)");
     Log(L"  --steam-dir <dir>  Left 4 Dead 2 install dir (default: found via Steam)");
     Log(L"  --documents <dir>  replace the Documents folder (tests only)");
     Log(L"  --target <exe>     start this exe instead of left4dead2.exe (tests only)");
@@ -360,8 +362,8 @@ static void LoadLauncherConfig() {
             "; hud_safe_zone: 16:9 = on screens wider than 16:9 keep the HUD in a centred 16:9 zone\r\n"
             ";   (default); off = vanilla HUD at the screen edges\r\n"
             "hud_safe_zone=16:9\r\n"
-            "; lan: 1 = games you host are for the local network only (sv_lan 1, no Steam\r\n"
-            ";   authentication) and others may join with 'connect <your LAN IP>'; 0 = normal (default)\r\n"
+            "; lan: 1 = others may join a game you host with 'connect <your IP>' in the console, on your\r\n"
+            ";   LAN or over a virtual LAN such as Radmin VPN; 0 = only through a Steam lobby (default)\r\n"
             "lan=0\r\n"
             "; extra game arguments, e.g. -console\r\n"
             "extra_args=\r\n";
@@ -1498,31 +1500,145 @@ static bool EnsureVanilla() {
 
 // ---------------------------------------------------------------- Steam client (AppID 550)
 // The game needs a running Steam client with a logged-in account that owns Left 4 Dead 2.
-// We never start Steam ourselves (the game would otherwise ask Steam to start, or fail silently).
-static bool CheckSteamRunning() {
-    if (!opt.target.empty()) return true;   // tests with a fake game
-    DWORD pid = 0, user = 0, sz = sizeof(DWORD);
-    RegGetValueW(HKEY_CURRENT_USER, L"Software\\Valve\\Steam\\ActiveProcess", L"pid", RRF_RT_REG_DWORD, nullptr, &pid, &sz);
+// Not running: start the player's own steam.exe with -silent and wait for the login.
+struct SteamState {
+    bool running = false;      // a steam.exe process exists
+    bool registered = false;   // ... and it is the one that wrote ActiveProcess\pid
+    DWORD pid = 0, user = 0;
+};
+
+// Tests only (--test): another registry key and shorter waits, so the start route can be tested with a
+// stand-in steam.exe without stopping the real client or logging anyone out.
+static std::wstring TestEnv(const wchar_t* name) {
+    wchar_t buf[256];
+    DWORD n = opt.test ? GetEnvironmentVariableW(name, buf, 256) : 0;
+    return n && n < 256 ? std::wstring(buf) : L"";
+}
+static std::wstring SteamKey() {
+    std::wstring t = TestEnv(L"L4D2MOD_TEST_STEAM_KEY");
+    return t.empty() ? L"Software\\Valve\\Steam" : t;
+}
+
+static SteamState QuerySteam() {
+    SteamState s;
+    std::wstring key = SteamKey() + L"\\ActiveProcess";
+    DWORD pid = 0, sz = sizeof(DWORD);
+    RegGetValueW(HKEY_CURRENT_USER, key.c_str(), L"pid", RRF_RT_REG_DWORD, nullptr, &pid, &sz);
     sz = sizeof(DWORD);
-    RegGetValueW(HKEY_CURRENT_USER, L"Software\\Valve\\Steam\\ActiveProcess", L"ActiveUser", RRF_RT_REG_DWORD, nullptr, &user, &sz);
-    bool running = false;
+    RegGetValueW(HKEY_CURRENT_USER, key.c_str(), L"ActiveUser", RRF_RT_REG_DWORD, nullptr, &s.user, &sz);
     if (pid) {
         if (HANDLE h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid)) {
             wchar_t img[MAX_PATH * 2]; DWORD n = MAX_PATH * 2; DWORD code = 0;
-            running = QueryFullProcessImageNameW(h, 0, img, &n) && EqI(Leaf(img), L"steam.exe") &&
-                      GetExitCodeProcess(h, &code) && code == STILL_ACTIVE;
+            s.registered = QueryFullProcessImageNameW(h, 0, img, &n) && EqI(Leaf(img), L"steam.exe") &&
+                           GetExitCodeProcess(h, &code) && code == STILL_ACTIVE;
             CloseHandle(h);
         }
     }
-    if (!running && ProcessRunning(L"steam.exe", 0)) running = true;   // registry not (yet) updated
-    if (!running)
+    s.running = s.registered;
+    if (s.registered) s.pid = pid;
+    else if (TestEnv(L"L4D2MOD_TEST_STEAM_KEY").empty() && ProcessRunning(L"steam.exe", 0, &s.pid)) s.running = true;   // registry not (yet) updated
+    return s;
+}
+
+static std::wstring FindSteamExe() {
+    std::wstring key = SteamKey();
+    wchar_t buf[1024]; DWORD sz = sizeof(buf);
+    if (RegGetValueW(HKEY_CURRENT_USER, key.c_str(), L"SteamExe", RRF_RT_REG_SZ, nullptr, buf, &sz) == ERROR_SUCCESS && buf[0]) {
+        std::wstring exe = Full(buf);
+        if (EqI(Leaf(exe), L"steam.exe") && FileExists(exe)) return exe;
+    }
+    sz = sizeof(buf);
+    if (RegGetValueW(HKEY_CURRENT_USER, key.c_str(), L"SteamPath", RRF_RT_REG_SZ, nullptr, buf, &sz) == ERROR_SUCCESS && buf[0]) {
+        std::wstring exe = Full(buf) + L"\\steam.exe";
+        if (FileExists(exe)) return exe;
+    }
+    return L"";
+}
+
+static bool StartSteamClient(const std::wstring& exe) {
+    std::wstring cmd = Quote(exe) + L" -silent";
+    std::wstring cwd = Parent(exe), desktop = L"WinSta0\\Default";   // a login window must be where the player can see it
+    // Steam outlives the game: keep it out of a job object of whoever started us, when that job allows it.
+    for (DWORD flags : { (DWORD)CREATE_BREAKAWAY_FROM_JOB, (DWORD)0 }) {
+        STARTUPINFOW si{ sizeof(si) }; PROCESS_INFORMATION pi{};
+        si.lpDesktop = &desktop[0];
+        std::vector<wchar_t> buf(cmd.begin(), cmd.end()); buf.push_back(0);
+        if (CreateProcessW(exe.c_str(), buf.data(), nullptr, nullptr, FALSE, flags, nullptr, cwd.c_str(), &si, &pi)) {
+            CloseHandle(pi.hThread); CloseHandle(pi.hProcess);
+            return true;
+        }
+    }
+    Log(L"starting Steam failed (error %lu)", GetLastError());
+    return false;
+}
+
+static bool EnsureSteamRunning() {
+    if (!opt.target.empty()) return true;   // tests with a fake game
+    SteamState s = QuerySteam();
+    if (s.running && s.user) {
+        Log(L"Steam client running (pid %lu), user logged in", s.pid);
+        return true;
+    }
+
+    // Waiting takes a while without a window, so a second click is likely: only one launcher waits.
+    HANDLE once = CreateMutexW(nullptr, FALSE, L"Local\\L4D2ModWaitingForSteam");
+    if (once && GetLastError() == ERROR_ALREADY_EXISTS) {
+        CloseHandle(once);
+        return Fail(EXIT_REFUSED, L"Left 4 Dead 2 is already starting: it is waiting for Steam."), false;
+    }
+    struct Closer { HANDLE h; ~Closer() { if (h) CloseHandle(h); } } closer{ once };
+
+    DWORD limit = 60;                    // Steam runs, nobody logged in: time to finish the login
+    bool started = false;
+    // Steam ended without cleaning up (crash, power loss): the old ActiveUser says nothing about the new client.
+    DWORD staleUser = 0;
+    ULONGLONG registeredAt = 0;
+    auto start = [&]() {
+        std::wstring exe = FindSteamExe();
+        if (exe.empty())
+            return Fail(EXIT_SETUP, L"Steam is not running, and steam.exe was not found.\n\nLeft 4 Dead 2 needs the Steam client: install Steam, "
+                        L"log in with the account that owns Left 4 Dead 2 (AppID 550), and start the game again."), false;
+        Log(L"Steam not running: starting %s -silent", Quote(exe).c_str());
+        staleUser = s.user;
+        started = true;
+        limit = 120;
+        return StartSteamClient(exe) ||
+               (Fail(EXIT_SETUP, L"Steam is not running and could not be started.\n\nStart Steam, log in with the account that owns "
+                     L"Left 4 Dead 2 (AppID 550), and start the game again."), false);
+    };
+    if (!s.running) { if (!start()) return false; }
+    else Log(L"Steam client running (pid %lu), no account logged in yet: waiting for the login", s.pid);
+    std::wstring testLimit = TestEnv(L"L4D2MOD_TEST_STEAM_TIMEOUT");
+
+    ULONGLONG t0 = GetTickCount64(), nextLog = 10;
+    for (;;) {
+        Sleep(250);
+        s = QuerySteam();
+        ULONGLONG now = GetTickCount64(), sec = (now - t0) / 1000;
+        if (!s.running && !started) {    // it was just closing when we looked
+            if (!start()) return false;
+            t0 = now;
+            continue;
+        }
+        if (s.registered && !registeredAt) registeredAt = now;
+        if (!s.user || s.user != staleUser) staleUser = 0;
+        bool fresh = !staleUser || (registeredAt && now - registeredAt > 15000);
+        if (s.registered && s.user && fresh) {
+            Log(L"Steam client running (pid %lu), user logged in (waited %.1f s)", s.pid, (now - t0) / 1000.0);
+            return true;
+        }
+        if (sec >= (testLimit.empty() ? limit : (DWORD)_wtoi(testLimit.c_str()))) break;
+        if (sec >= nextLog) {
+            Log(L"waiting for Steam: %s (%llu s)", s.running ? L"no account logged in yet" : L"client not up yet", sec);
+            nextLog += 10;
+        }
+    }
+    Log(L"gave up waiting for Steam after %llu s", (GetTickCount64() - t0) / 1000);
+    if (!s.running)
         return Fail(EXIT_SETUP, L"Steam is not running.\n\nLeft 4 Dead 2 needs the Steam client: start Steam, log in with the account "
                     L"that owns Left 4 Dead 2 (AppID 550), and start the game again."), false;
-    if (!user)
-        return Fail(EXIT_SETUP, L"Steam is running, but no account is logged in.\n\nLog in to Steam with the account that owns "
-                    L"Left 4 Dead 2 (AppID 550), and start the game again."), false;
-    Log(L"Steam client running (pid %lu), user logged in", pid);
-    return true;
+    return Fail(EXIT_SETUP, L"Steam is running, but no account is logged in.\n\nLog in to Steam with the account that owns "
+                L"Left 4 Dead 2 (AppID 550), and start the game again."), false;
 }
 
 // ---------------------------------------------------------------- Steam install (read-only)
@@ -1757,12 +1873,12 @@ static bool BuildCommandLine(std::wstring& cmdline) {
     // Tests always keep it off.
     if (opt.test || cfg.vpkAssoc != L"1") { args.push_back(L"+cl_ignore_vpk_assocation"); args.push_back(L"1"); }
     // Multiplayer: nothing is needed for Steam lobbies (Play With Friends / invites); the engine
-    // defaults are right. lan=1 is for LAN parties: a server we host (console "map" or a lobby with
-    // "Local Server") only accepts class-C local clients, skips Steam authentication/heartbeat, and
-    // lets players join with "connect <ip>" (default sv_allow_lobby_connect_only 1 refuses that).
+    // defaults are right. lan=1 lets players join with "connect <ip>", which the default
+    // sv_allow_lobby_connect_only 1 refuses. Not sv_lan 1: with that the engine only accepts private
+    // addresses (10/8, 172.16/12, 192.168/16) or the host's own class B, so it rejects Radmin VPN (26/8).
     if (cfg.lan == L"1") {
-        for (auto* a : { L"+sv_lan", L"1", L"+sv_allow_lobby_connect_only", L"0" }) args.push_back(a);
-        Log(L"lan=1: hosting for the local network only (sv_lan 1, direct connect allowed)");
+        for (auto* a : { L"+sv_allow_lobby_connect_only", L"0" }) args.push_back(a);
+        Log(L"lan=1: others may join with connect <ip> (LAN or virtual LAN)");
     } else if (!cfg.lan.empty() && cfg.lan != L"0") Log(L"lan '%s' is not 0 or 1, using 0", cfg.lan.c_str());
     if (opt.test) {
         // Small window by default; a test may choose its own size with -w/-h (e.g. an ultrawide check).
@@ -1925,7 +2041,7 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, LPWSTR, int) {
                                            : L"unpack to cache (old container format or redirect DLL)");
         if (g_vfsMode && opt.verifyVanilla && !VerifyVfs()) return EXIT_SETUP;
     }
-    if (!opt.dryRun && !CheckSteamRunning()) return EXIT_SETUP;
+    if (!opt.dryRun && !EnsureSteamRunning()) return g_failCode;
     if (C.version == 2) {
         if (g_vfsMode) { if (!SetupVfsLoader()) { CleanupLoader(); return EXIT_SETUP; } }
         else if (!EnsureVanilla()) return EXIT_SETUP;
