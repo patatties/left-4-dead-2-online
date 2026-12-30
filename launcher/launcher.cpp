@@ -3,8 +3,10 @@
 // Order of work on every start:
 //   1. Resolve state root  Documents\My Games\Left 4 Dead 2\  (SHGetKnownFolderPath(FOLDERID_Documents))
 //      and create config\ saves\ logs\ cache\.
-//   2. Mod root: payload appended to this exe (repack) -> extracted to cache\mod\<hash>\,
-//      otherwise the folder above this exe (mod package / build\package).
+//   2. Mod root: the mod part in <name>.dat next to this exe (repack) -> extracted to cache\mod\<hash>\,
+//      otherwise the folder above this exe (mod package / build\package). Up to v0.2.0 the mod part was behind
+//      the starter in the exe; the first start moves it to the .dat (MoveContainerOut), because nothing may be
+//      written behind or into a signed exe.
 //      Repack with vanilla part (container v2): check the .bin files next to the exe.
 //   3. Updater (RunUpdater -> l4d2upd_run from mod\updater, linked in), then mod-file check.
 //   4. Steam client: started with -silent when it is not running, then wait for the login. Game root: the Steam install of L4D2 (registry + libraryfolders.vdf),
@@ -13,7 +15,7 @@
 //   6. Start left4dead2.exe SUSPENDED with -insecure -game <dir> ..., inject
 //      l4d2mod_redirect.dll, resume. Refuse if -insecure cannot be guaranteed.
 //
-// Nothing is written into the Steam folder or next to this exe.
+// Nothing is written into the Steam folder. Next to this exe only an update writes (.exe, .dat, .new and .old files).
 
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
@@ -23,7 +25,8 @@
 #include <knownfolders.h>
 #include <tlhelp32.h>
 #include <bcrypt.h>
-#include <winver.h>
+#include <wintrust.h>
+#include <softpub.h>
 #include <string>
 #include <vector>
 #include <cstdio>
@@ -72,6 +75,7 @@ struct Options {
 
 struct Paths {
     std::wstring self, selfDir;
+    std::wstring data;   // repack: the file with the container (mod part, vanilla reference): <name>.dat, up to v0.2.0 the exe
     std::wstring root, config, saves, logs, cache;
     std::wstring modRoot, redirectDll;
     std::wstring steamDir, gameExe, gameDir;
@@ -388,15 +392,17 @@ static void LoadLauncherConfig() {
 }
 
 // ---------------------------------------------------------------- repack container (§6.1, §7)
-// v1: <stub><mod zip><L4D2ModPayloadFooter>                          mod part only; game from Steam
-// v2: <stub><mod zip><vanilla ref JSON><L4D2ModContainerFooter2>     vanilla part in <exe-base>.bin[.NNN]
-// Plain stub (no footer): mod package / TwoFly mode.
+// v1: <mod zip><L4D2ModPayloadFooter>                          mod part only; game from Steam
+// v2: <mod zip><vanilla ref JSON><L4D2ModContainerFooter2>     vanilla part in <name>.bin[.NNN]
+// This is the whole <name>.dat; the exe is the released starter, byte for byte. Up to v0.2.0 it was behind the starter
+// in the exe (offsets count from the start of the file, so both read the same).
+// Plain starter without a .dat: mod package / TwoFly mode.
 static const char kStubFeatures[] = L4D2MOD_STUB_FEATURES;
 static bool RemoveTree(const std::wstring& dir);
 
 struct Container {
-    int version = 0;              // 0 = plain stub, 1 or 2
-    std::string stub, mod, vref;  // raw parts (the exe itself is small: stub + mod zip + reference)
+    int version = 0;        // 0 = none, 1 or 2
+    std::string mod, vref;  // raw parts
 } C;
 
 static bool SplitContainerBytes(const std::string& self, Container& c, std::wstring& err) {
@@ -408,12 +414,11 @@ static bool SplitContainerBytes(const std::string& self, Container& c, std::wstr
         if (memcmp(f.magic, L4D2MOD_CONTAINER2_MAGIC, 16) == 0) {
             unsigned long long end = self.size() - sizeof(f);
             if (f.modOffset > end || f.modSize > end - f.modOffset || f.vrefOffset != f.modOffset + f.modSize ||
-                f.vrefSize != end - f.vrefOffset) { err = L"Repack exe is damaged (container sizes)."; return false; }
-            c.stub = self.substr(0, (size_t)f.modOffset);
+                f.vrefSize != end - f.vrefOffset) { err = L"Repack data is damaged (container sizes)."; return false; }
             c.mod = self.substr((size_t)f.modOffset, (size_t)f.modSize);
             c.vref = self.substr((size_t)f.vrefOffset, (size_t)f.vrefSize);
-            if (!Sha256(c.mod.data(), c.mod.size(), h) || memcmp(h, f.modSha256, 32) != 0) { err = L"Repack exe is damaged (SHA-256 of the mod part)."; return false; }
-            if (!Sha256(c.vref.data(), c.vref.size(), h) || memcmp(h, f.vrefSha256, 32) != 0) { err = L"Repack exe is damaged (SHA-256 of the vanilla reference)."; return false; }
+            if (!Sha256(c.mod.data(), c.mod.size(), h) || memcmp(h, f.modSha256, 32) != 0) { err = L"Repack data is damaged (SHA-256 of the mod part)."; return false; }
+            if (!Sha256(c.vref.data(), c.vref.size(), h) || memcmp(h, f.vrefSha256, 32) != 0) { err = L"Repack data is damaged (SHA-256 of the vanilla reference)."; return false; }
             c.version = 2;
             return true;
         }
@@ -423,10 +428,9 @@ static bool SplitContainerBytes(const std::string& self, Container& c, std::wstr
         memcpy(&f, self.data() + self.size() - sizeof(f), sizeof(f));
         if (memcmp(f.magic, L4D2MOD_PAYLOAD_MAGIC, 16) == 0) {
             unsigned long long end = self.size() - sizeof(f);
-            if (f.offset > end || f.size != end - f.offset) { err = L"Repack payload is damaged (size)."; return false; }
-            c.stub = self.substr(0, (size_t)f.offset);
+            if (f.offset > end || f.size != end - f.offset) { err = L"Repack data is damaged (size)."; return false; }
             c.mod = self.substr((size_t)f.offset, (size_t)f.size);
-            if (!Sha256(c.mod.data(), c.mod.size(), h) || memcmp(h, f.sha256, 32) != 0) { err = L"Repack payload is damaged (SHA-256)."; return false; }
+            if (!Sha256(c.mod.data(), c.mod.size(), h) || memcmp(h, f.sha256, 32) != 0) { err = L"Repack data is damaged (SHA-256)."; return false; }
             c.version = 1;
             return true;
         }
@@ -434,26 +438,132 @@ static bool SplitContainerBytes(const std::string& self, Container& c, std::wstr
     return true;   // plain stub
 }
 
-// New container bytes. Version 2 when there is a vanilla reference, else version 1.
-static std::string BuildContainer(const std::string& stub, const std::string& mod, const std::string& vref, bool v2) {
-    std::string out = stub + mod;
+// The bytes of the .dat. Version 2 when there is a vanilla reference, else version 1.
+static std::string BuildContainer(const std::string& mod, const std::string& vref, bool v2) {
+    std::string out = mod;
     if (v2) {
         out += vref;
         L4D2ModContainerFooter2 f{};
         memcpy(f.magic, L4D2MOD_CONTAINER2_MAGIC, 16);
-        f.modOffset = stub.size(); f.modSize = mod.size();
+        f.modOffset = 0; f.modSize = mod.size();
         Sha256(mod.data(), mod.size(), f.modSha256);
-        f.vrefOffset = stub.size() + mod.size(); f.vrefSize = vref.size();
+        f.vrefOffset = mod.size(); f.vrefSize = vref.size();
         Sha256(vref.data(), vref.size(), f.vrefSha256);
         out.append((const char*)&f, sizeof(f));
     } else {
         L4D2ModPayloadFooter f{};
         memcpy(f.magic, L4D2MOD_PAYLOAD_MAGIC, 16);
-        f.offset = stub.size(); f.size = mod.size();
+        f.offset = 0; f.size = mod.size();
         Sha256(mod.data(), mod.size(), f.sha256);
         out.append((const char*)&f, sizeof(f));
     }
     return out;
+}
+
+// ---------------------------------------------------------------- own files next to the exe
+static std::wstring NoExt(const std::wstring& p) { size_t d = p.find_last_of(L".\\"); return d == std::wstring::npos || p[d] != L'.' ? p : p.substr(0, d); }
+
+// A running exe can be renamed but not deleted, and during an update two of them run: the one that installed it and the
+// new one, which may move the mod part out. So there is more than one name.
+static std::wstring OldName(int i) { return P.self + L".old" + (i ? std::to_wstring(i) : L""); }
+static const int kOldNames = 4;
+static void CleanUpOwnFiles() {
+    for (int i = 0; i < kOldNames; ++i) DeleteFileW(OldName(i).c_str());
+    DeleteFileW((P.self + L".new").c_str());
+    DeleteFileW((NoExt(P.self) + L".dat.new").c_str());
+}
+// <exe>.new becomes the exe; the one that was there gets the name that comes back in old.
+static bool SwapExe(std::wstring& old) {
+    for (int i = 0; i < kOldNames; ++i) {
+        old = OldName(i);
+        if (DeleteFileW(old.c_str()) || GetLastError() == ERROR_FILE_NOT_FOUND) break;
+    }
+    if (!upd::move_retry(P.self, old, 0)) return false;
+    if (upd::move_retry(P.self + L".new", P.self, MOVEFILE_WRITE_THROUGH)) return true;
+    DWORD e = GetLastError();
+    upd::move_retry(old, P.self, 0);
+    SetLastError(e);
+    return false;
+}
+// Writes a new file and reads it back.
+static bool WriteNew(const std::wstring& file, const std::string& bytes) {
+    std::string back;
+    HANDLE h = CreateFileW(file.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h == INVALID_HANDLE_VALUE) { Log(L"cannot write %s (error %lu)", file.c_str(), GetLastError()); return false; }
+    DWORD w = 0;
+    bool ok = WriteFile(h, bytes.data(), (DWORD)bytes.size(), &w, nullptr) && w == bytes.size() && FlushFileBuffers(h);
+    DWORD e = GetLastError();
+    CloseHandle(h);
+    if (ok && ReadAll(file, back) && back == bytes) return true;
+    Log(L"writing %s failed (error %lu)", file.c_str(), e);
+    DeleteFileW(file.c_str());
+    return false;
+}
+
+// Is the signature of this exe there and does it match every byte? Windows compares the hash before it looks at the
+// certificates, so an answer about those (offline, a PC that does not know the root yet) means that the file is right.
+static bool SignedAndWhole(const std::wstring& file) {
+    WINTRUST_FILE_INFO fi{ sizeof(fi) };
+    fi.pcwszFilePath = file.c_str();
+    WINTRUST_DATA d{ sizeof(d) };
+    d.dwUIChoice = WTD_UI_NONE; d.fdwRevocationChecks = WTD_REVOKE_NONE; d.dwUnionChoice = WTD_CHOICE_FILE; d.pFile = &fi;
+    d.dwStateAction = WTD_STATEACTION_VERIFY; d.dwProvFlags = WTD_CACHE_ONLY_URL_RETRIEVAL;
+    GUID action = WINTRUST_ACTION_GENERIC_VERIFY_V2;
+    LONG r = WinVerifyTrust((HWND)INVALID_HANDLE_VALUE, &action, &d);
+    d.dwStateAction = WTD_STATEACTION_CLOSE;
+    WinVerifyTrust((HWND)INVALID_HANDLE_VALUE, &action, &d);
+    bool ok = r == ERROR_SUCCESS || r == CERT_E_UNTRUSTEDROOT || r == CERT_E_CHAINING || r == CERT_E_EXPIRED || r == TRUST_E_TIME_STAMP;
+    if (!ok) Log(L"signature of %s: 0x%08lx", file.c_str(), (unsigned long)r);
+    return ok;
+}
+
+// The starter of a release is also in its mod zip (launcher\left-4-dead-2.exe, the same bytes as the release asset).
+// Returns it when it is one that finds its mod part in the .dat, else "".
+static bool ModZipParts(const std::string& zip, std::string& stub, std::string& dll) {
+    std::wstring tmp = P.cache + L"modcheck-" + std::to_wstring(GetCurrentProcessId());
+    std::vector<std::string> files; std::string err;
+    bool ok = WriteAll(tmp + L".zip", zip.data(), zip.size()) && upd::zip_extract(tmp + L".zip", tmp, files, err) &&
+              ReadAll(tmp + L"\\launcher\\left-4-dead-2.exe", stub) && ReadAll(tmp + L"\\launcher\\" L4D2MOD_REDIRECT_DLL, dll);
+    DeleteFileW((tmp + L".zip").c_str());
+    RemoveTree(tmp);
+    return ok;
+}
+
+// Puts a release in place: its starter as the exe, as it is, and the container in the .dat. The .dat goes last because it
+// has the version: cut off in between, the new exe finds the old .dat and updates once more. When the container is still
+// in the exe there is no .dat to fall back on, so then it goes first: cut off in between, the exe still has everything.
+// Result: L4D2UPD_OPS_OK, _READONLY (cannot write here) or _FAIL. Unless it is OK nothing has changed.
+static int InstallRelease(const std::string& stub, const std::string& container) {
+    const std::wstring dat = NoExt(P.data) + L".dat", newDat = dat + L".new", newExe = P.self + L".new";
+    std::wstring old;
+    if (stub.find(L4D2MOD_STUB_FEATURES_DAT) == std::string::npos) { Log(L"repack: this release has no starter for the .dat"); return L4D2UPD_OPS_FAIL; }
+    int rc = L4D2UPD_OPS_FAIL;
+    if (!WriteNew(newDat, container) || !WriteNew(newExe, stub)) rc = L4D2UPD_OPS_READONLY;
+    else if (!SignedAndWhole(newExe)) Log(L"repack: the new starter is not signed or damaged; nothing changed");
+    else if (P.data == P.self) {
+        if (upd::move_retry(newDat, dat, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) && SwapExe(old)) rc = L4D2UPD_OPS_OK;
+    } else if (!SwapExe(old)) {
+        if (GetLastError() == ERROR_ACCESS_DENIED) rc = L4D2UPD_OPS_READONLY;
+    } else if (upd::move_retry(newDat, dat, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) rc = L4D2UPD_OPS_OK;
+    else upd::move_retry(old, P.self, MOVEFILE_REPLACE_EXISTING);
+    if (rc != L4D2UPD_OPS_OK) {
+        Log(L"repack: exe and .dat not replaced (error %lu)", GetLastError());
+        DeleteFileW(newDat.c_str());
+        DeleteFileW(newExe.c_str());
+        return rc;
+    }
+    P.data = dat;
+    return rc;
+}
+
+// An updater up to v0.2.0 writes [starter][mod part][vanilla reference] into the exe and changes the icon and version of
+// the starter, which breaks its signature. So the first start takes the released starter from the mod part (no internet
+// needed) and moves the rest to the .dat. Not possible (read-only folder, disk full): the game starts from the exe as it is.
+static void MoveContainerOut() {
+    std::string stub, dll;
+    if (ModZipParts(C.mod, stub, dll) && InstallRelease(stub, BuildContainer(C.mod, C.vref, C.version == 2)) == L4D2UPD_OPS_OK)
+        Log(L"repack: mod part moved from the exe to %s; the exe is the released, signed starter (%zu bytes)", P.data.c_str(), stub.size());
+    else Log(L"repack: the mod part stays in the exe for now");
 }
 
 // An unpacked mod part is usable when it was finished (.complete) and nobody removed its main files.
@@ -513,12 +623,28 @@ static bool ExtractPayload() {
 }
 
 static bool ResolveModRoot() {
-    std::string self; std::wstring err;
-    if (!ReadAll(P.self, self)) return Fail(EXIT_SETUP, L"cannot read %s", P.self.c_str()), false;
-    if (!SplitContainerBytes(self, C, err)) return Fail(EXIT_SETUP, L"%s\n\nGet a fresh copy of %s.", err.c_str(), Leaf(P.self).c_str()), false;
+    std::string file; std::wstring err;
+    // The exe comes first: only an updater up to v0.2.0 (or a fresh copy of such a repack) puts the mod part there, and then
+    // it is newer than a .dat that is still next to it.
+    P.data = P.self;
+    if (!ReadAll(P.self, file)) return Fail(EXIT_SETUP, L"cannot read %s", P.self.c_str()), false;
+    if (!SplitContainerBytes(file, C, err)) return Fail(EXIT_SETUP, L"%s\n\nGet a fresh copy of %s.", err.c_str(), Leaf(P.data).c_str()), false;
+    const bool inExe = C.version != 0;
+    if (!inExe && !FileExists(P.selfDir + L"\\" L4D2MOD_REDIRECT_DLL)) {   // not a mod package (<modroot>\launcher\): a repack
+        // named like the exe, or like the .bin files when somebody renamed the exe
+        P.data = NoExt(P.self) + L".dat";
+        if (!FileExists(P.data)) P.data = P.selfDir + L"\\Left 4 Dead 2.dat";
+        if (!FileExists(P.data)) return Fail(EXIT_SETUP, L"%s is missing.\n\nIt belongs next to %s and the .bin files.", Leaf(P.data).c_str(), Leaf(P.self).c_str()), false;
+        if (!ReadAll(P.data, file)) return Fail(EXIT_SETUP, L"cannot read %s", P.data.c_str()), false;
+        if (!SplitContainerBytes(file, C, err) || !C.version)
+            return Fail(EXIT_SETUP, L"%s is damaged. %s\n\nGet a fresh copy of it.", Leaf(P.data).c_str(), err.c_str()), false;
+    }
     P.repack = C.version != 0;
-    if (P.repack) { if (!ExtractPayload()) return false; }
-    else P.modRoot = Parent(P.selfDir);   // <modroot>\launcher\left-4-dead-2.exe
+    if (P.repack) {
+        CleanUpOwnFiles();
+        if (inExe) MoveContainerOut();
+        if (!ExtractPayload()) return false;
+    } else P.modRoot = Parent(P.selfDir);   // <modroot>\launcher\left-4-dead-2.exe
     Log(L"mod root: %s (%s)", P.modRoot.c_str(),
         C.version == 2 ? L"repack with vanilla part" : C.version == 1 ? L"repack, mod part only" : L"mod package");
     return true;
@@ -540,200 +666,24 @@ static std::wstring ModVersionFromTwofly(const std::wstring& modRoot) {
 }
 
 // ---------------------------------------------------------------- updater (§6, §6.1)
-// Repack container callbacks. Only the mod part or the stub change. The vanilla reference (and with
+// Repack container callbacks. Only the mod part and the starter change. The vanilla reference (and with
 // it the .bin files) is carried over byte for byte: the vanilla part never changes through an update.
-static bool ReloadContainer(Container& c) {
-    std::string self; std::wstring err;
-    return ReadAll(P.self, self) && SplitContainerBytes(self, c, err) && c.version != 0;
-}
-static int WriteNewExe(const std::string& bytes) {
-    std::wstring tmp = P.self + L".new";
-    if (!WriteAll(tmp, bytes.data(), bytes.size())) {
-        DeleteFileW(tmp.c_str());
-        Log(L"repack: cannot write next to the exe; cache fallback");
-        return L4D2UPD_OPS_READONLY;
-    }
-    // The first replacement in this run moves the running exe to <exe>.old. A second one (stub after
-    // mod part) replaces the new, not running file directly: <exe>.old is still the running image.
-    static bool replacedOnce = false;
-    bool ok = replacedOnce ? upd::move_retry(tmp, P.self, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)
-                           : l4d2upd_replace_file_inplace(P.self.c_str(), tmp.c_str()) != 0;
-    if (!ok) { Log(L"repack: cannot replace %s (error %lu)", P.self.c_str(), GetLastError()); DeleteFileW(tmp.c_str()); return L4D2UPD_OPS_READONLY; }
-    replacedOnce = true;
-    return L4D2UPD_OPS_OK;
-}
 static int OpsGetModVersion(void*, wchar_t* buf, size_t cap) {
     std::wstring v = ModVersionFromTwofly(P.modRoot);
     if (v.empty()) return L4D2UPD_OPS_FAIL;
     wcsncpy_s(buf, cap, v.c_str(), _TRUNCATE);
     return L4D2UPD_OPS_OK;
 }
-static std::string PatchStub(const std::string& stub, const std::wstring& ver, bool released);
 static int OpsReplaceModPart(void*, const wchar_t* zipPath, const wchar_t* ver) {
-    Container c; std::string zip;
-    if (!ReloadContainer(c) || !ReadAll(zipPath, zip) || zip.size() < 4 || zip.compare(0, 2, "PK") != 0) return L4D2UPD_OPS_FAIL;
-    if (c.version == 2) {
-        // The game root of this repack lies in the cache; an older redirect DLL refuses that and the game
-        // could not start any more. Only take a mod part whose DLL supports it.
-        std::wstring tmp = P.cache + L"modcheck-" + std::to_wstring(GetCurrentProcessId());
-        std::vector<std::string> files; std::string err, dll;
-        bool ok = upd::zip_extract(zipPath, tmp, files, err) && ReadAll(tmp + L"\\launcher\\" L4D2MOD_REDIRECT_DLL, dll) &&
-                  dll.find(L4D2MOD_REDIRECT_FEATURES) != std::string::npos;
-        RemoveTree(tmp);
-        if (!ok) {
-            Log(L"repack: mod part %s does not support the unpacked game root (needs %S); kept the current mod part", ver, L4D2MOD_REDIRECT_FEATURES);
-            return L4D2UPD_OPS_FAIL;
-        }
-    }
-    int rc = WriteNewExe(BuildContainer(PatchStub(c.stub, ver, false), zip, c.vref, c.version == 2));
-    if (rc == L4D2UPD_OPS_OK) Log(L"repack: mod part replaced in place with %s (vanilla part unchanged)", ver);
-    return rc;
-}
-static int OpsGetStubSha256(void*, char* hex65) {
-    Container c;
-    if (!ReloadContainer(c)) return L4D2UPD_OPS_FAIL;
-    unsigned char h[32]; if (!Sha256(c.stub.data(), c.stub.size(), h)) return L4D2UPD_OPS_FAIL;
-    static const char* d = "0123456789abcdef";
-    for (int i = 0; i < 32; ++i) { hex65[i * 2] = d[h[i] >> 4]; hex65[i * 2 + 1] = d[h[i] & 15]; }
-    hex65[64] = 0;
-    return L4D2UPD_OPS_OK;
-}
-
-// What Windows and TwoFly see of a repack exe comes from the resources of its stub:
-//   - icon: a released stub has the icon of the mod launcher (the game icon never goes to GitHub), so a new stub gets
-//     the icon resources of the running repack exe;
-//   - version: FileVersion/ProductVersion always say which version the MOD PART has. The mod part and the stub are
-//     replaced one by one, and a release can do without a new stub; so both replacements set it.
-struct ResCopy { HANDLE upd; bool ok; };
-static BOOL CALLBACK CopyResLang(HMODULE m, LPCWSTR type, LPCWSTR name, WORD lang, LONG_PTR p) {
-    auto* c = (ResCopy*)p;
-    HRSRC r = FindResourceExW(m, type, name, lang);
-    HGLOBAL g = r ? LoadResource(m, r) : nullptr;
-    void* data = g ? LockResource(g) : nullptr;
-    if (!data || !UpdateResourceW(c->upd, type, name, lang, data, SizeofResource(m, r))) c->ok = false;
-    return TRUE;
-}
-static BOOL CALLBACK CopyResName(HMODULE m, LPCWSTR type, LPWSTR name, LONG_PTR p) {
-    EnumResourceLanguagesW(m, type, name, CopyResLang, p);
-    return TRUE;
-}
-struct ResId { std::wstring type, name; WORD typeId, nameId, lang; };
-static BOOL CALLBACK ListResLang(HMODULE, LPCWSTR type, LPCWSTR name, WORD lang, LONG_PTR p) {
-    ResId r{}; r.lang = lang;
-    if (IS_INTRESOURCE(type)) r.typeId = (WORD)(ULONG_PTR)type; else r.type = type;
-    if (IS_INTRESOURCE(name)) r.nameId = (WORD)(ULONG_PTR)name; else r.name = name;
-    ((std::vector<ResId>*)p)->push_back(r);
-    return TRUE;
-}
-static BOOL CALLBACK ListResName(HMODULE m, LPCWSTR type, LPWSTR name, LONG_PTR p) {
-    EnumResourceLanguagesW(m, type, name, ListResLang, p);
-    return TRUE;
-}
-
-// One node of a VS_VERSIONINFO tree. Every node starts on 4 bytes, so padding inside it is correct as well.
-static std::string VerNode(const wchar_t* key, WORD type, const void* value, size_t bytes, WORD valueLen, const std::vector<std::string>& children = {}) {
-    std::string b(6, '\0');
-    b.append((const char*)key, (wcslen(key) + 1) * sizeof(wchar_t));
-    auto pad = [&b] { while (b.size() % 4) b += '\0'; };
-    pad();
-    b.append((const char*)value, bytes);
-    for (auto& c : children) { pad(); b += c; }
-    WORD h[3] = { (WORD)b.size(), valueLen, type };
-    memcpy(&b[0], h, sizeof(h));
-    return b;
-}
-static std::string VersionResource(const std::wstring& ver) {
-    upd::SemVer v = upd::parse_semver(ToUtf8(ver));
-    VS_FIXEDFILEINFO f{};
-    f.dwSignature = 0xFEEF04BD; f.dwStrucVersion = 0x10000; f.dwFileOS = VOS_NT_WINDOWS32; f.dwFileType = VFT_APP;
-    f.dwFileVersionMS = f.dwProductVersionMS = MAKELONG((WORD)v.minor, (WORD)v.major);
-    f.dwFileVersionLS = f.dwProductVersionLS = MAKELONG(0, (WORD)v.patch);
-    std::vector<std::string> strings;
-    auto add = [&](const wchar_t* k, const std::wstring& s) { strings.push_back(VerNode(k, 1, s.c_str(), (s.size() + 1) * 2, (WORD)(s.size() + 1))); };
-    add(L"CompanyName", L"patatties"); add(L"FileDescription", L"Left 4 Dead 2"); add(L"ProductName", L"Left 4 Dead 2");   // like build-repack.ps1
-    add(L"OriginalFilename", L"Left 4 Dead 2.exe");
-    add(L"FileVersion", ver); add(L"ProductVersion", ver); add(L"Comments", L"mod " + ver);
-    std::string table = VerNode(L"040904B0", 1, nullptr, 0, 0, strings);
-    DWORD tr = MAKELONG(0x409, 1200);
-    std::string var = VerNode(L"Translation", 0, &tr, sizeof(tr), sizeof(tr));
-    return VerNode(L"VS_VERSION_INFO", 0, &f, sizeof(f), sizeof(f),
-                   { VerNode(L"StringFileInfo", 1, nullptr, 0, 0, { table }), VerNode(L"VarFileInfo", 1, nullptr, 0, 0, { var }) });
-}
-
-// Sets the version resource of the exe file "to"; with icons also the icon resources of the running exe.
-static bool UpdateStubResources(const std::wstring& to, const std::wstring& ver, bool icons) {
-    HMODULE src = nullptr;
-    if (icons) {
-        src = LoadLibraryExW(P.self.c_str(), nullptr, LOAD_LIBRARY_AS_DATAFILE | LOAD_LIBRARY_AS_IMAGE_RESOURCE);
-        if (!src) return false;
-        if (!FindResourceW(src, MAKEINTRESOURCEW(1), RT_GROUP_ICON)) icons = false;   // nothing to copy
-    }
-    // What the new stub has of these is removed first, so nothing of it stays next to ours.
-    std::vector<ResId> old;
-    if (HMODULE m = LoadLibraryExW(to.c_str(), nullptr, LOAD_LIBRARY_AS_DATAFILE | LOAD_LIBRARY_AS_IMAGE_RESOURCE)) {
-        EnumResourceNamesW(m, RT_VERSION, ListResName, (LONG_PTR)&old);
-        if (icons) { EnumResourceNamesW(m, RT_ICON, ListResName, (LONG_PTR)&old); EnumResourceNamesW(m, RT_GROUP_ICON, ListResName, (LONG_PTR)&old); }
-        FreeLibrary(m);
-    }
-    HANDLE upd = BeginUpdateResourceW(to.c_str(), FALSE);
-    if (!upd) { if (src) FreeLibrary(src); return false; }
-    ResCopy c{ upd, true };
-    for (auto& r : old)
-        UpdateResourceW(upd, r.typeId ? MAKEINTRESOURCEW(r.typeId) : r.type.c_str(), r.nameId ? MAKEINTRESOURCEW(r.nameId) : r.name.c_str(), r.lang, nullptr, 0);
-    if (icons) {
-        EnumResourceNamesW(src, RT_ICON, CopyResName, (LONG_PTR)&c);
-        EnumResourceNamesW(src, RT_GROUP_ICON, CopyResName, (LONG_PTR)&c);
-    }
-    if (src) FreeLibrary(src);
-    std::string vi = VersionResource(ver);
-    if (!UpdateResourceW(upd, RT_VERSION, MAKEINTRESOURCEW(1), 0x409, &vi[0], (DWORD)vi.size())) c.ok = false;
-    return EndUpdateResourceW(upd, !c.ok) && c.ok;
-}
-
-// The stub with version "ver" (and, for a stub from a release, our icon). Unchanged if that fails.
-static std::string PatchStub(const std::string& stub, const std::wstring& ver, bool released) {
-    std::wstring tmp = P.cache + L"stub-" + std::to_wstring(GetCurrentProcessId()) + L".exe";
-    std::string out;
-    bool ok = false;
-    for (int i = 0; i < 5 && !ok; ++i) {   // a virus scanner may hold a new exe for a moment
-        if (i) Sleep(200);
-        ok = WriteAll(tmp, stub.data(), stub.size()) && UpdateStubResources(tmp, ver, released) && ReadAll(tmp, out) && out.size() > 2;
-    }
-    if (!ok) Log(L"repack: could not set the %s of the stub (error %lu); using it as it is", released ? L"icon and version" : L"version", GetLastError());
-    DeleteFileW(tmp.c_str());
-    return ok ? out : stub;
-}
-
-static int OpsReplaceStub(void*, const wchar_t* stubPath, const wchar_t* ver) {
-    Container c, as; std::string stub;
-    if (!ReloadContainer(c) || !ReadAll(stubPath, stub)) return L4D2UPD_OPS_FAIL;
-    if (stub.size() < 0x40 || stub.compare(0, 2, "MZ") != 0) { Log(L"repack: new stub %s is not an exe; kept the current stub", ver); return L4D2UPD_OPS_FAIL; }
-    auto u32 = [&](size_t o) {
-        return (unsigned int)(unsigned char)stub[o] | ((unsigned int)(unsigned char)stub[o + 1] << 8) |
-               ((unsigned int)(unsigned char)stub[o + 2] << 16) | ((unsigned int)(unsigned char)stub[o + 3] << 24);
-    };
-    unsigned int pe = u32(0x3c);
-    if (pe > stub.size() - 24 || memcmp(stub.data() + pe, "PE\0\0", 4) != 0) {
-        Log(L"repack: new stub %s is not a PE executable; kept the current stub", ver);
+    std::string zip, stub, dll;
+    if (!ReadAll(zipPath, zip) || zip.compare(0, 2, "PK") != 0) return L4D2UPD_OPS_FAIL;
+    // The game root of this repack is not the Steam folder; an older redirect DLL refuses that and the game could not start.
+    if (!ModZipParts(zip, stub, dll) || (C.version == 2 && dll.find(L4D2MOD_REDIRECT_FEATURES) == std::string::npos)) {
+        Log(L"repack: mod part %s does not support this repack (needs %S); kept the current one", ver, L4D2MOD_REDIRECT_FEATURES);
         return L4D2UPD_OPS_FAIL;
     }
-    // A release stub asset is a bare launcher exe. Reject a full repack container (stub + mod part +
-    // vanilla reference + footer) or a damaged container, which would nest a container inside the stub.
-    std::wstring err;
-    if (!SplitContainerBytes(stub, as, err)) {
-        Log(L"repack: new stub %s is damaged (%s); kept the current stub", ver, err.c_str());
-        return L4D2UPD_OPS_FAIL;
-    }
-    if (as.version != 0) {
-        Log(L"repack: new stub %s is a full repack container (v%d), not a bare stub; kept the current stub", ver, as.version);
-        return L4D2UPD_OPS_FAIL;
-    }
-    if (stub.find(kStubFeatures) == std::string::npos) {
-        Log(L"repack: new stub %s does not understand the vanilla part (container v2); kept the current stub", ver);
-        return L4D2UPD_OPS_FAIL;
-    }
-    int rc = WriteNewExe(BuildContainer(PatchStub(stub, ver, true), c.mod, c.vref, c.version == 2));
-    if (rc == L4D2UPD_OPS_OK) Log(L"repack: stub replaced in place with %s", ver);
+    int rc = InstallRelease(stub, BuildContainer(zip, C.vref, C.version == 2));
+    if (rc == L4D2UPD_OPS_OK) Log(L"repack: starter and mod part replaced with %s (vanilla part unchanged)", ver);
     return rc;
 }
 
@@ -747,8 +697,6 @@ static bool RunUpdater() {
     ops.size = sizeof(ops);
     ops.get_mod_version = OpsGetModVersion;
     ops.replace_mod_part = OpsReplaceModPart;
-    ops.get_stub_sha256 = OpsGetStubSha256;
-    ops.replace_stub = OpsReplaceStub;
     L4d2UpdOptions o{};
     o.size = sizeof(o);
     o.mode = P.repack ? L4D2UPD_MODE_REPACK : L4D2UPD_MODE_MOD;
@@ -809,8 +757,7 @@ struct Vanilla {
 } V;
 
 static std::wstring BinName(size_t i) {
-    std::wstring base = P.self;
-    if (base.size() > 4 && EqI(base.substr(base.size() - 4), L".exe")) base.resize(base.size() - 4);
+    std::wstring base = NoExt(P.data);
     if (i == 0) return base + L".bin";
     wchar_t sfx[16]; _snwprintf_s(sfx, _TRUNCATE, L".bin.%03u", (unsigned)i);
     return base + sfx;
@@ -1400,7 +1347,7 @@ static DWORD g_vanillaPrepMs = 0;
 static bool PrepareVanilla() {
     DWORD t0 = GetTickCount();
     std::wstring err;
-    if (!ParseVanillaRef(err)) return Fail(EXIT_SETUP, L"%s is damaged: %s.", Leaf(P.self).c_str(), err.c_str()), false;
+    if (!ParseVanillaRef(err)) return Fail(EXIT_SETUP, L"%s is damaged: %s.", Leaf(P.data).c_str(), err.c_str()), false;
     if (!CheckBinParts()) return false;
     if (!LoadVanillaIndex()) return false;
     g_vanillaPrepMs = GetTickCount() - t0;
@@ -1960,7 +1907,7 @@ static int StartGame(const std::wstring& cmdline) {
     SetEnvironmentVariableW(L4D2MOD_ENV_ROOT, NoSlash(P.root).c_str());
     SetEnvironmentVariableW(L4D2MOD_ENV_GAMEDIR, P.gameDir.c_str());
     SetEnvironmentVariableW(L4D2MOD_ENV_STEAMDIR, P.steamDir.c_str());
-    SetEnvironmentVariableW(L4D2MOD_ENV_VFSEXE, g_vfsMode ? P.self.c_str() : nullptr);
+    SetEnvironmentVariableW(L4D2MOD_ENV_VFSEXE, g_vfsMode ? P.data.c_str() : nullptr);
     SetEnvironmentVariableW(L"__COMPAT_LAYER", L"HighDpiAware");
     // DXVK only exists on the Vulkan path (-vulkan loads bin\dxvk_d3d9.dll); with dx9 the game uses the
     // system d3d9.dll, so keep the environment vanilla there.

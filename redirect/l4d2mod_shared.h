@@ -9,11 +9,11 @@
 #define L4D2MOD_ENV_ROOT     L"L4D2MOD_ROOT"      // Documents\My Games\Left 4 Dead 2
 #define L4D2MOD_ENV_GAMEDIR  L"L4D2MOD_GAMEDIR"   // the -game dir (inside ROOT\cache)
 #define L4D2MOD_ENV_STEAMDIR L"L4D2MOD_STEAMDIR"  // game root (Steam install, temp loader dir, or unpacked cache)
-#define L4D2MOD_ENV_VFSEXE   L"L4D2MOD_VFS_EXE"   // repack exe: vanilla files are read from its .bin files (VFS)
+#define L4D2MOD_ENV_VFSEXE   L"L4D2MOD_VFS_EXE"   // repack .dat (up to v0.2.0 the exe): vanilla files are read from its .bin files (VFS)
 
 #define L4D2MOD_REDIRECT_DLL L"l4d2mod_redirect.dll"
 
-// Repack payload: <stub exe bytes><payload><footer>. See repack\build-repack.ps1.
+// Repack payload: <payload><footer> in <name>.dat; up to v0.2.0 behind the starter in the exe. See repack\build-repack.ps1.
 #define L4D2MOD_PAYLOAD_MAGIC "L4D2MOD-PAYLOAD1"   // exactly 16 bytes
 #pragma pack(push, 1)
 struct L4D2ModPayloadFooter {
@@ -26,7 +26,9 @@ struct L4D2ModPayloadFooter {
 static_assert(sizeof(L4D2ModPayloadFooter) == 64, "footer must be 64 bytes");
 
 // Repack container v2 (repack with the vanilla part):
-//   <name>.exe = <stub exe bytes><mod part (zip)><vanilla reference (UTF-8 JSON)><L4D2ModContainerFooter2>
+//   <name>.exe = the released starter, byte for byte: its signature covers the whole file
+//   <name>.dat = <mod part (zip)><vanilla reference (UTF-8 JSON)><L4D2ModContainerFooter2>
+//                (up to v0.2.0 this was behind the starter in the exe)
 //   <name>.bin, <name>.bin.001, ... = vanilla part: each file starts with L4D2RepackBinHeader, followed by
 //   a slice of one logical stream (all vanilla files back to back, uncompressed, then a text index).
 // The mod part and the stub can be replaced on their own (updater); the vanilla part never changes.
@@ -37,7 +39,9 @@ static_assert(sizeof(L4D2ModPayloadFooter) == 64, "footer must be 64 bytes");
 // Both markers: container2 (legacy unpack to cache, v0.1.0/0.1.1) and vfs-repack (no unpacking: vanilla read
 // straight from the .bins by the VFS in the redirect DLL). Old stubs search for the container2 marker,
 // new stubs for vfs-repack; keeping both lets an old repack take a new mod part (it then runs in cache mode).
-#define L4D2MOD_STUB_FEATURES "L4D2MOD-STUB-FEATURES:container2 L4D2MOD-STUB-FEATURES:vfs-repack"
+// data-file: the starter finds its container in the .dat. Keep the first two in front: v0.2.0 searches for them as one text.
+#define L4D2MOD_STUB_FEATURES "L4D2MOD-STUB-FEATURES:container2 L4D2MOD-STUB-FEATURES:vfs-repack L4D2MOD-STUB-FEATURES:data-file"
+#define L4D2MOD_STUB_FEATURES_DAT "vfs-repack L4D2MOD-STUB-FEATURES:data-file"
 #define L4D2MOD_STUB_FEATURES_VFS "L4D2MOD-STUB-FEATURES:vfs-repack"
 #define L4D2MOD_REDIRECT_FEATURES "L4D2MOD-REDIRECT-FEATURES:vanilla-in-cache L4D2MOD-REDIRECT-FEATURES:vfs-repack"
 #define L4D2MOD_REDIRECT_FEATURES_VFS "L4D2MOD-REDIRECT-FEATURES:vfs-repack"

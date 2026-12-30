@@ -16,20 +16,15 @@ if(NOT L4D2MOD_COMMIT)
   set(L4D2MOD_COMMIT nogit)
 endif()
 option(L4D2MOD_RELEASE "Release build (version label without hash)" OFF)
-# left-4-dead-2.ico is our own drawing (launcher/tools/make-icon.ps1). The private repack build passes the game's icon
-# instead; that one is never committed.
-set(L4D2MOD_ICON "" CACHE FILEPATH "Other .ico for the launcher (repack build only; never committed)")
-if(NOT L4D2MOD_ICON)
-  set(L4D2MOD_ICON "${CMAKE_CURRENT_SOURCE_DIR}/left-4-dead-2.ico")
-endif()
-set(L4D2MOD_PRODUCT "Left 4 Dead 2 Online launcher" CACHE STRING "ProductName in the version resource")
-set(L4D2MOD_FILE_VERSION "" CACHE STRING "Override FileVersion/ProductVersion (repack build: the repack version)")
-set(L4D2MOD_ORIGINAL_FILENAME "left-4-dead-2.exe" CACHE STRING "OriginalFilename in the version resource")
-if(L4D2MOD_FILE_VERSION)
-  set(L4D2MOD_FV "${L4D2MOD_FILE_VERSION}")
-  set(L4D2MOD_FV_STRING "${L4D2MOD_FILE_VERSION}")
+# left-4-dead-2.ico is our own drawing (launcher/tools/make-icon.ps1). The launcher is also the exe of the repack, as it
+# is: icon and version cannot be changed after it is signed. TwoFly reads the version from it.
+set(L4D2MOD_ICON "${CMAKE_CURRENT_SOURCE_DIR}/left-4-dead-2.ico")
+set(L4D2MOD_PRODUCT "Left 4 Dead 2 Online")
+set(L4D2MOD_ORIGINAL_FILENAME "left-4-dead-2.exe")
+set(L4D2MOD_FV "${L4D2MOD_VERSION}")
+if(L4D2MOD_RELEASE)
+  set(L4D2MOD_FV_STRING "${L4D2MOD_VERSION}")
 else()
-  set(L4D2MOD_FV "${L4D2MOD_VERSION}")
   set(L4D2MOD_FV_STRING "${L4D2MOD_VERSION}+${L4D2MOD_COMMIT}")
 endif()
 string(REPLACE "." "," L4D2MOD_VERSION_COMMAS "${L4D2MOD_FV},0")
@@ -59,7 +54,7 @@ target_compile_definitions(launcher PRIVATE
   L4D2MOD_VERSION="${L4D2MOD_VERSION}" L4D2MOD_COMMIT="${L4D2MOD_COMMIT}"
   L4D2MOD_RELEASE=$<IF:$<BOOL:${L4D2MOD_RELEASE}>,1,0>)
 set_target_properties(launcher PROPERTIES CXX_STANDARD 17 CXX_STANDARD_REQUIRED ON)
-target_link_libraries(launcher PRIVATE l4d2updater winhttp bcrypt shell32 ole32 advapi32)
+target_link_libraries(launcher PRIVATE l4d2updater winhttp bcrypt shell32 ole32 advapi32 wintrust)
 target_link_options(launcher PRIVATE /MANIFEST:NO)
 
 add_subdirectory(${MOD_ROOT}/redirect ${CMAKE_BINARY_DIR}/redirect)

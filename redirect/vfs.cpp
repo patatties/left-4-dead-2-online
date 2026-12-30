@@ -1,6 +1,6 @@
 // Virtual filesystem reading vanilla Left 4 Dead 2 files straight from the repack .exe/.bins.
 // Format (repack\build-repack.ps1, mod\launcher\launcher.cpp):
-//   <name>.exe = <stub><mod part zip><vanilla reference JSON><L4D2ModContainerFooter2 (128 B)>
+//   <name>.dat = <mod part zip><vanilla reference JSON><L4D2ModContainerFooter2 (128 B)> (up to v0.2.0 behind the starter in the exe)
 //   <name>.bin, .bin.001, ... = L4D2RepackBinHeader (64 B) + raw bytes of one stream slice.
 // The stream holds every vanilla file back to back (each file wholly inside one part), then the
 // text index "<sha256> <size> <offset> <mtime> <path>". The reference JSON has the container id,
@@ -382,9 +382,9 @@ bool VfsInit(const std::wstring& gameRoot, const std::wstring& repackExe, const 
     for (uint64_t s : partSizes) { if (s > partSize) return false; total += s; }
     if (idxOff + idxSize != total) { LogW(L"reference does not match its parts"); return false; }
 
-    // Bin base name from the exe name (Left 4 Dead 2.exe -> Left 4 Dead 2).
+    // Bin base name from the name of the .dat or exe (Left 4 Dead 2.dat -> Left 4 Dead 2).
     std::wstring base = g_selfPath;
-    if (base.size() > 4 && _wcsicmp(base.c_str() + base.size() - 4, L".exe") == 0) base.resize(base.size() - 4);
+    if (base.size() > 4 && base[base.size() - 4] == L'.') base.resize(base.size() - 4);
     std::wstring exeDir = ParentOf(g_selfPath);
     (void)exeDir;
     // The container in the JSON is 32 hex chars; the bin header stores the 16 raw bytes.

@@ -4,7 +4,7 @@ A modernisation layer for Left 4 Dead 2, run through the TwoFly launcher.
 
 This repository holds only our own mod files. It contains **no** game files: you need your own copy of Left 4 Dead 2 from Steam (AppID 550).
 
-Status: v0.2.0 — modern resolutions/ultrawide, Steam lobbies and LAN work; the launcher starts Steam when needed; the private repack runs the vanilla game straight from its `.bin` parts via a virtual filesystem (nothing is unpacked).
+Status: v0.2.1 — modern resolutions/ultrawide, Steam lobbies and LAN work; the launcher starts Steam when needed; the private repack runs the vanilla game straight from its `.bin` parts via a virtual filesystem (nothing is unpacked).
 
 - Hooks and proxies only load when the game runs with `-insecure` (no VAC servers), which the launcher enforces.
 - Settings, logs and cache are stored in `Documents\My Games\Left 4 Dead 2\`.
@@ -62,5 +62,7 @@ Joining by IP address works on a normal LAN and on a virtual LAN such as Radmin 
 - The *Lan* tab of the server browser lists dedicated LAN servers only; a game you host with `map` does not show up there.
 
 The launcher also accepts a game folder packed next to it (`<name>.bin`, `<name>.bin.001`, ...). That format exists only for private, local builds; such packs are never published here.
+
+Our own programs are signed since v0.2.1. The exe of a repack is therefore the released `left-4-dead-2-stub.exe`, byte for byte; the mod package and the reference to the `.bin` files are in `<name>.dat` next to it, and an update replaces both. An older repack gets this form by itself: the updater of v0.2.0 still writes everything into the exe, and the first start after that puts the signed starter back and moves the rest to the `.dat`. If the folder is read-only, the exe stays as it is and works as before. Release build: `tools\make-release.ps1` (signs before it packs, and refuses without a valid signature).
 
 In a repack (container v2, format 2) the vanilla files are **not unpacked**: the `.bin` files hold them raw (each file wholly inside one `.bin` part) and the redirect DLL's VFS serves every file of the game root straight from the `.bin` files (`CreateFile`, `ReadFile`, `SetFilePointer`, `GetFileSize`, `GetFileInformationByHandle`, `CreateFileMapping`/`MapViewOfFile`, `GetFileAttributes`, `FindFirstFile`/`FindNextFile`, ...). The launcher extracts only the small loader subset (about 125 MB: `left4dead2.exe`, `bin\`, `left4dead2\bin\`) to `%TEMP%\Left 4 Dead 2`; that folder is removed when the game exits (and on the next start after a crash). Nothing of the vanilla game is cached in `My Games`; only state, logs, saves and the mod package live there. Older packs in the previous format (files may span `.bin` parts) still unpack once to `cache\vanilla\`.
